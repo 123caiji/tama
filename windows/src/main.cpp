@@ -1082,6 +1082,11 @@ void applyWindowScaleAndPosition(AppState& app, bool anchorBottomCenter, bool pe
     if (x + newW < vx + 40 || x > vx + vw - 40 || y + newH < vy + 40 || y > vy + vh - 40) {
         computeDefaultOrigin(newW, newH, x, y);
     }
+    // 保证窗口完整落在虚拟桌面内：右/下边缘溢出会让猫被屏幕边框裁掉
+    if (x + newW > vx + vw) x = vx + vw - newW;
+    if (y + newH > vy + vh) y = vy + vh - newH;
+    if (x < vx) x = vx;
+    if (y < vy) y = vy;
 
     HWND insertAfter = app.settings.alwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST;
     SetWindowPos(app.hwnd, insertAfter, x, y, newW, newH, SWP_NOACTIVATE);
@@ -2490,6 +2495,28 @@ void tickAndRender(AppState& app) {
       }
     }
 
+    // 呈现前重新读取窗口位置：漫步/下落可能在本帧中途移动过窗口，
+    // 用 tick 开头捕获的矩形会让 UpdateLayeredWindow 把窗口覆盖回旧位置。
+    RECT wrNow;
+    GetWindowRect(app.hwnd, &wrNow);
+    POINT ptDst = { wrNow.left, wrNow.top };
+    SIZE szWnd = { w, h };
+    POINT ptSrc = { 0, 0 };
+    BLENDFUNCTION blend = {};
+    blend.BlendOp = AC_SRC_OVER;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+
+    HDC screenDC = GetDC(nullptr);
+    BOOL presented = UpdateLayeredWindow(app.hwnd, screenDC, &ptDst, &szWnd, app.memDC, &ptSrc, 0, &blend, ULW_ALPHA);
+    ReleaseDC(nullptr, screenDC);
+    if (presented) {
+        app.ulwFailures = 0;
+    } else if (++app.ulwFailures > 30) {
+        // Surface lost (typically after Win+L / display reconnect): rebuild the DIB next frame.
+        app.ulwFailures = 0;
+        app.destroyBuffer();
+    }
 }
 
 /// 自适应帧间隔（移植上游 v1.5.x 思路）：活跃 60Hz、空闲 20Hz、睡眠 10Hz、隐藏 4Hz。
