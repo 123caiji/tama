@@ -2474,27 +2474,6 @@ void tickAndRender(AppState& app) {
     g_lastActivity = "renderer.draw";
     CatRenderer::draw(g, app.physics, app.settings, activeSkin(app));
 
-    // 调试用帧采样：设置环境变量 KC_SNAP=<目录> 时按间隔落盘 BMP，便于核对真实渲染姿态（默认不生效）
-    { static int snapTick = 0; static int snapSaved = 0; const char* snapDir = getenv("KC_SNAP");
-      if (snapDir && (snapTick++ % 15) == 0 && snapSaved < 80) {
-          char fname[MAX_PATH];
-          sprintf(fname, "%s\\snap_%04d.bmp", snapDir, snapSaved++);
-          FILE* f = fopen(fname, "wb");
-          if (f) {
-              BITMAPFILEHEADER bfh = {}; BITMAPINFOHEADER bih = {};
-              bih.biSize = sizeof(BITMAPINFOHEADER); bih.biWidth = w; bih.biHeight = h;
-              bih.biPlanes = 1; bih.biBitCount = 32; bih.biCompression = BI_RGB;
-              bfh.bfType = 0x4D42; bfh.bfOffBits = sizeof(bfh) + sizeof(bih);
-              bfh.bfSize = bfh.bfOffBits + (DWORD)(w * h * 4);
-              fwrite(&bfh, sizeof(bfh), 1, f); fwrite(&bih, sizeof(bih), 1, f);
-              const BYTE* src = static_cast<const BYTE*>(app.dibBits);
-              const int stride = w * 4;
-              for (int row = h - 1; row >= 0; --row) fwrite(src + (size_t)row * stride, 1, stride, f);
-              fclose(f);
-          }
-      }
-    }
-
     // 呈现前重新读取窗口位置：漫步/下落可能在本帧中途移动过窗口，
     // 用 tick 开头捕获的矩形会让 UpdateLayeredWindow 把窗口覆盖回旧位置。
     RECT wrNow;

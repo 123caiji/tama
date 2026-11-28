@@ -139,6 +139,135 @@ public:
         return -1;
     }
 
+    // ===================== 侧视四足行走（真猫轮廓） =====================
+    // 正视骨架无法表达四足步态，行走时改用侧视剪影：低伏水平躯干 + 四条短腿 + 上翘尾。
+    static void quadLegStroke(Gdiplus::Graphics& g, float rootX, float rootY, float footX, float footY,
+                              float rootW, float footW, Gdiplus::Color c, float kneeDir) {
+        using namespace Gdiplus;
+        float kneeX = rootX + (footX - rootX) * 0.28f + 10.5f * kneeDir;
+        float kneeY = rootY + (footY - rootY) * 0.56f;
+        Pen up(c, rootW), lo(c, footW);
+        up.SetStartCap(LineCapRound); up.SetEndCap(LineCapRound);
+        lo.SetStartCap(LineCapRound); lo.SetEndCap(LineCapRound);
+        GraphicsPath upper;
+        upper.AddBezier(rootX, rootY, rootX + 3.0f, rootY + (kneeY - rootY) * 0.45f,
+                        kneeX - 3.0f, kneeY - 3.0f, kneeX, kneeY);
+        GraphicsPath lower;
+        lower.AddBezier(kneeX, kneeY, kneeX - 1.5f, kneeY + 7.0f, footX + 1.0f, footY - 8.0f, footX, footY);
+        g.DrawPath(&up, &upper);
+        g.DrawPath(&lo, &lower);
+        SolidBrush paw(c);
+        g.FillEllipse(&paw, footX - footW * 0.72f, footY - footW * 0.52f, footW * 1.45f, footW * 1.0f);
+    }
+
+    static void drawQuadrupedSide(Gdiplus::Graphics& g, float anchorX, float groundY,
+                                  const CatPhysics& physics, const SkinSpec& skin, float w) {
+        using namespace Gdiplus;
+        auto WA = [&](const Color& c) {
+            return Color((BYTE)std::clamp(c.GetA() * w, 0.0f, 255.0f), c.GetR(), c.GetG(), c.GetB());
+        };
+        // 侧视整体按坐姿视觉高度归一到相近体量（贴地放大，不改变落点）
+        GraphicsState qScale = g.Save();
+        g.TranslateTransform(anchorX, groundY);
+        g.ScaleTransform(1.42f, 1.42f);
+        g.TranslateTransform(-anchorX, -groundY);
+        Color base = col(skin.palette.body);
+        bool dark = base.GetR() + base.GetG() + base.GetB() < 210;
+        Color nearLimb = WA(shadeCol(base, dark ? 2.30f : 0.88f));
+        Color farLimb  = Color((BYTE)std::clamp(150.0f * w, 0.0f, 255.0f),
+                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetR(),
+                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetG(),
+                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetB());
+        Color tailCol  = WA(col(skin.palette.tail));
+        Color bodyCol  = WA(base);
+
+        float bodyCY = groundY - 66.0f + physics.walkBob * 0.5f;
+        const float bodySwayX = std::sin(physics.gaitPhase * 2.0f) * 1.6f;
+        const float bodyRX = 54.0f, bodyRY = 29.0f;
+        const float cx = anchorX + bodySwayX;
+        const float frontRootX = cx + 34.0f;
+        const float hindRootX  = cx - 38.0f;
+        const float rootY = bodyCY + bodyRY - 4.0f;
+
+        float cyc = physics.gaitPhase / 6.2831853f;
+        cyc -= std::floor(cyc);
+
+        auto legAt = [&](float phase, float rx, float reach, Color c, float rw, float fw, float kneeDir) {
+            float s = phase - std::floor(phase);
+            const float duty = 0.56f;
+            float dx, lift;
+            if (s < duty) {
+                float u = s / duty;
+                dx = reach * (1.0f - 2.0f * u);
+                lift = 0.0f;
+            } else {
+                float u = (s - duty) / (1.0f - duty);
+                float e = u * u * (3.0f - 2.0f * u);
+                dx = -reach + 2.0f * reach * e;
+                lift = 13.0f * std::sin(3.14159265f * u);
+            }
+            quadLegStroke(g, rx, rootY, rx + dx, groundY - lift, rw, fw, c, kneeDir);
+        };
+
+        // 远侧腿（后远 + 前近 同相；对角小跑）
+        legAt(cyc + 0.5f, hindRootX - 6.0f, 20.0f, farLimb, 9.5f, 7.5f, -1.0f);
+        legAt(cyc, frontRootX + 6.0f, 18.0f, farLimb, 9.0f, 7.0f, 1.0f);
+
+        // 尾巴：从臀部向后上方翘起
+        {
+            Pen tp(tailCol, 12.0f);
+            tp.SetStartCap(LineCapRound); tp.SetEndCap(LineCapRound);
+            GraphicsPath tail;
+            float wag = std::sin(physics.gaitPhase * 0.5f) * 3.0f;
+            tail.AddBezier(cx - bodyRX + 12.0f, bodyCY + 5.0f,
+                           cx - 62.0f, bodyCY + 6.0f + wag,
+                           cx - 70.0f, bodyCY - 12.0f + wag,
+                           cx - 58.0f, bodyCY - 34.0f + wag);
+            g.DrawPath(&tp, &tail);
+        }
+
+        // 躯干（背线平直、腹部略垂、臀部圆隆，避免正椭圆的「老鼠」观感）
+        {
+            GraphicsPath bp;
+            bp.AddBezier(cx - 50.0f, bodyCY - 16.0f, cx - 44.0f, bodyCY - 33.0f, cx - 12.0f, bodyCY - 31.0f, cx + 12.0f, bodyCY - 29.0f);
+            bp.AddBezier(cx + 12.0f, bodyCY - 29.0f, cx + 34.0f, bodyCY - 28.0f, cx + 48.0f, bodyCY - 22.0f, cx + 48.0f, bodyCY - 12.0f);
+            bp.AddBezier(cx + 48.0f, bodyCY - 12.0f, cx + 52.0f, bodyCY + 2.0f, cx + 40.0f, bodyCY + 21.0f, cx + 16.0f, bodyCY + 23.0f);
+            bp.AddBezier(cx + 16.0f, bodyCY + 23.0f, cx - 10.0f, bodyCY + 25.0f, cx - 38.0f, bodyCY + 23.0f, cx - 48.0f, bodyCY + 11.0f);
+            bp.AddBezier(cx - 48.0f, bodyCY + 11.0f, cx - 56.0f, bodyCY + 1.0f, cx - 54.0f, bodyCY - 7.0f, cx - 50.0f, bodyCY - 16.0f);
+            bp.CloseFigure();
+            SolidBrush bb(bodyCol);
+            g.FillPath(&bb, &bp);
+        }
+
+        // 头 + 耳
+        {
+            float hx = cx + 52.0f + std::sin(physics.gaitPhase * 2.0f + 0.9f) * 1.8f,
+              hy = bodyCY - 24.0f + physics.walkBob * 0.45f, hr = 26.0f;
+            // 脖子过渡
+            SolidBrush bb(bodyCol);
+            g.FillEllipse(&bb, cx + 20.0f, bodyCY - 46.0f, 52.0f, 48.0f);
+            float earTwitch = std::sin(physics.time * 3.1f) * 0.6f;
+            PointF earL[3] = { PointF(hx - 20.0f, hy - 14.0f), PointF(hx - 26.0f, hy - 44.0f + earTwitch), PointF(hx + 2.0f, hy - 22.0f) };
+            PointF earR[3] = { PointF(hx + 4.0f, hy - 22.0f), PointF(hx + 14.0f, hy - 46.0f + earTwitch), PointF(hx + 22.0f, hy - 12.0f) };
+            SolidBrush eb(bodyCol);
+            g.FillPolygon(&eb, earL, 3);
+            g.FillPolygon(&eb, earR, 3);
+            g.FillEllipse(&eb, hx - hr, hy - hr, hr * 2.0f, hr * 2.0f);
+            // 眼（黄绿）
+            SolidBrush eye(Color((BYTE)std::clamp(235.0f * w, 0.0f, 255.0f), 205, 214, 120));
+            g.FillEllipse(&eye, hx + 4.0f, hy - 8.0f, 7.5f, 10.5f);
+            // 鼻
+            SolidBrush nose(Color((BYTE)std::clamp(220.0f * w, 0.0f, 255.0f), 226, 158, 168));
+            PointF np[3] = { PointF(hx + 24.0f, hy + 4.0f), PointF(hx + 32.0f, hy + 5.0f), PointF(hx + 28.0f, hy + 10.0f) };
+            g.FillPolygon(&nose, np, 3);
+        }
+
+        // 近侧腿（最后画，压在躯干前）
+        legAt(cyc, hindRootX, 20.0f, nearLimb, 11.0f, 8.8f, -1.0f);
+        legAt(cyc + 0.5f, frontRootX, 18.0f, nearLimb, 10.5f, 8.4f, 1.0f);
+        g.Restore(qScale);
+    }
+
     static void draw(Gdiplus::Graphics& g, const CatPhysics& physics, const CatSettings& settings, const SkinSpec& skin) {
         using namespace Gdiplus;
         g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -208,6 +337,13 @@ public:
 
         // 2. Mini 65% Mechanical Keyboard (facing cat) + Backlit Glow
         drawWithLayerAlpha(g, deskAlpha, [&](Gdiplus::Graphics& lg) { Gdiplus::GraphicsState dsk = lg.Save(); lg.TranslateTransform(0.0f, scruffS * 28.0f); drawKeyboard(lg, physics, settings.keyboardTheme, settings.eyeTheme, settings.showKeyLegends, settings.keyboardMarquee); lg.Restore(dsk); });
+
+        // 行走：切换为侧视四足剪影（正视骨架无法表达四足步态）
+        if (poseW >= 0.55f && scruff < 0.02f) {
+            drawQuadrupedSide(g, seatX, 247.0f, physics, skin, poseW);
+            g.Restore(flipState);
+            return;
+        }
 
         // 悬空：直接使用从上游 v1.4.3 移植的专用悬空姿态（拱背 / 四爪下垂 / 垂尾 / 瞪眼）
         if (scruff > 0.02f) {
@@ -1215,6 +1351,18 @@ private:
         c.c2.Y += (target.y - 30.0f - c.c2.Y) * reach;
         c.tip.X += (target.x - c.tip.X) * reach;
         c.tip.Y += (target.y - c.tip.Y) * reach;
+
+        // 四足行走：尾巴整体上扬并略向后收，避免长尾横拖地面被读成第五条腿
+        {
+            float wbT = std::clamp(physics.walkBlend.value, 0.0f, 1.0f);
+            if (wbT > 0.01f) {
+                c.root.Y -= 4.0f * wbT;
+                c.c1.Y  += 6.0f * wbT;
+                c.c2.Y  -= 16.0f * wbT;
+                c.tip.Y -= 30.0f * wbT;
+                c.tip.X -= 6.0f * wbT;
+            }
+        }
 
         // 后颈悬空：尾巴失去支撑自然下垂，随摆动左右甩（对齐上游的 limp droop）
         {
@@ -2572,17 +2720,18 @@ private:
             return Pt{ seatX + lx * sxs * c - ly * sys * sn, seatY + lx * sxs * sn + ly * sys * c };
         };
         float whp = std::clamp(physics.walkBlend.value, 0.0f, 1.0f);
-        float outK = 1.0f + whp * 0.52f;                          // 四足时后髋略外扩即足以露出后腿，扩太多会变成身外悬空的"第五肢"
+        float outK = 1.0f + whp * 0.14f;                          // 后髋外扩收到 14%：扩太多会变成身外悬空的"第五肢"，且腿被拉斜显长
         float lLy = bd.hindLeftY + 1.0f, rLy = rightHindY + 1.0f;
         float lLyW = lLy + whp * (CatPhysics::WalkHipDY - lLy);   // 髋位下移到躯干底部附近
         float rLyW = rLy + whp * (CatPhysics::WalkHipDY - rLy);
         Pt lHip = hip((leftHindX + hindW * 0.5f) * outK, lLyW);
         Pt rHip = hip((rightHindX + hindW * 0.5f) * outK, rLyW);
 
-        float startW = bd.limbStartW * 0.94f * (1.0f - 0.26f * whp);
-        float endW = bd.limbEndW * 0.90f * (1.0f - 0.22f * whp);
+        // 行走时腿宽几乎不变细：正面视角腿一细就成了"高跷"，猫的腿应该是短粗小柱
+        float startW = bd.limbStartW * 1.16f * (1.0f + 0.02f * whp);
+        float endW = bd.limbEndW * 1.04f;
         // 后腿本来就短，抬脚时让膝盖额外上收一点，四条腿才不会只剩前腿在动
-        auto kneeOf = [](Pt h, Pt p, float lift) { return Pt{ (h.x + p.x) * 0.5f - 5.5f - 2.0f * lift, (h.y + p.y) * 0.5f - 3.5f - 5.0f * lift }; };
+        auto kneeOf = [](Pt h, Pt p, float lift) { return Pt{ (h.x + p.x) * 0.5f + 7.0f + 2.5f * lift, (h.y + p.y) * 0.5f - 8.0f - 6.5f * lift }; };
         Pt lPaw = physics.backLeftPaw.point();
         Pt rPaw = physics.backRightPaw.point();
         float lLiftH = std::clamp((CatPhysics::BackLeftPawRest.y - lPaw.y) / 6.0f, 0.0f, 1.0f);
@@ -2618,8 +2767,8 @@ private:
         float idleBotY = seatY + 12.0f - lieS * 4.0f;
         float shX = bd.shoulderX * bw;
         float wbp = std::clamp(physics.walkBlend.value, 0.0f, 1.0f);
-        float limbStartW = bd.limbStartW * (1.0f - 0.22f * wbp);   // 四足时腿更细，避免蒲扇腿
-        float limbEndW = bd.limbEndW * (1.0f - 0.18f * wbp);
+        float limbStartW = bd.limbStartW * 1.14f * (1.0f + 0.02f * wbp);   // 行走时基本保持原粗度，避免"高跷腿"
+        float limbEndW = bd.limbEndW * 1.05f;
         // 肩位：坐姿 -58（长杆腿）→ 四足 WalkShoulderDY（躯干底部附近，腿长落到 ~30）
         float shDY = -58.0f + wbp * (CatPhysics::WalkShoulderDY + 58.0f);
 
@@ -2638,8 +2787,8 @@ private:
         } else {
             // 抬脚时把膝盖往上收、往前带：前腿很长，只让脚掌上下缩会像竖杆在抖，膝盖跟着折才像迈步
             float lLift = std::clamp((CatPhysics::LeftPawRest.y - lPos.y) / 7.0f, 0.0f, 1.0f) * physics.walkBlend.value;
-            Pt mid = { (leftShoulder.x + lPos.x) * 0.5f - (physics.leftPawOnMouse ? 8.0f : 4.0f) + 4.0f * lLift,
-                       (leftShoulder.y + lPos.y) * 0.5f - 6.0f - 9.0f * lLift };
+            Pt mid = { (leftShoulder.x + lPos.x) * 0.5f + (physics.leftPawOnMouse ? -6.0f : 6.0f) + 5.0f * lLift,
+                       (leftShoulder.y + lPos.y) * 0.5f - 9.0f - 11.0f * lLift };
             drawLimb(g, leftShoulder, mid, lPos, limbStartW, limbEndW, false, 0.78f, skin, true,
                      0.97f, 0.84f, wbp);
             if (wbp > 0.05f) drawLimbSocket(g, leftShoulder, Pt{ seatX, seatY - 8.0f }, limbStartW * 0.66f, skin, wbp * 0.96f);
@@ -2649,7 +2798,7 @@ private:
             if (lieS < 0.78f) drawIdleFrontLeg(g, { seatX + idleTopX, idleTopY }, { seatX + idleBotX, idleBotY }, false, skin);
         } else {
             float rLift = std::clamp((CatPhysics::RightPawRest.y - rPos.y) / 7.0f, 0.0f, 1.0f) * physics.walkBlend.value;
-            Pt mid = { (rightShoulder.x + rPos.x) * 0.5f + 4.0f - 4.0f * rLift, (rightShoulder.y + rPos.y) * 0.5f - 6.0f - 9.0f * rLift };
+            Pt mid = { (rightShoulder.x + rPos.x) * 0.5f - 6.0f - 5.0f * rLift, (rightShoulder.y + rPos.y) * 0.5f - 9.0f - 11.0f * rLift };
             drawLimb(g, rightShoulder, mid, rPos, limbStartW, limbEndW, true, 0.78f, skin, true,
                      1.0f, 0.84f, wbp);
             if (wbp > 0.05f) drawLimbSocket(g, rightShoulder, Pt{ seatX, seatY - 8.0f }, limbStartW * 0.66f, skin, wbp * 0.96f);
@@ -2823,7 +2972,7 @@ private:
         addQuadBezier(limbPath, {rightEdge[0].X,rightEdge[0].Y}, cap, {leftEdge[0].X,leftEdge[0].Y});
         limbPath.CloseFigure();
 
-        float pawR = endW * 0.58f;
+        float pawR = endW * 0.62f;
         RectF pawRect(end.x - pawR, end.y - pawR * 0.85f, pawR * 2.0f, pawR * 1.7f);
         const SkinColor& lineCol = pal.outline.set ? pal.outline : pal.crease;
 

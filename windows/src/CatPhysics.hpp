@@ -235,13 +235,14 @@ public:
 
     // ---- 四足姿态 walkPose（P1）：正面视角下把躯干抬起、四条腿等长落地 ----
     // 全部以 walkBlend 为闸：wb==0 时无任何影响（坐姿像素级不变）
-    static constexpr float WalkSeatDY      = -26.0f;  // seat 相对坐姿上移（226 → 200）
-    static constexpr float WalkGroundY     = 250.0f;  // 四足统一落地点
-    static constexpr float WalkShoulderDY  = 20.0f;   // 前肩相对 walk seat（腿长 = 250-220 = 30）
-    static constexpr float WalkHipDY       = 22.0f;   // 后髋相对 walk seat（腿长 = 250-222 = 28）
-    static constexpr float WalkFootReachF  = 15.0f;   // 前爪 Rest 下探（235 → 250）
-    static constexpr float WalkFootReachH  = 13.0f;   // 后爪 Rest 下探（237 → 250）
-    static constexpr float WalkHeadDY      = -20.0f;  // 头部随躯干上移量（略低于躯干，形成低头走路）
+    static constexpr float WalkSeatDY      = -12.0f;    // seat 不再上移：躯干下沉贴近地面，避免"人站起身 + 长腿"的观感
+    static constexpr float WalkGroundY     = 247.0f;  // 四足统一落地点
+    static constexpr float WalkShoulderDY  = 17.0f;   // 前肩相对 walk seat：肩落在躯干下缘内侧，腿长收敛
+    static constexpr float WalkHipDY       = 7.0f;    // 后髋相对 walk seat：与肩同高，后腿不再被拉成长杆
+    static constexpr float WalkFootReachF  = 10.0f;   // 前爪 Rest 下探（235 → 245）
+    static constexpr float WalkFootReachH  = 8.0f;    // 后爪 Rest 下探（237 → 245）
+    static constexpr float WalkHindSplay   = 7.0f;    // 后爪外摆量（原 20 会造成夸张劈叉）
+    static constexpr float WalkHeadDY      = -14.0f;  // 头部随躯干上移量（略低于躯干，形成低头走路）
 
     Spring2D leftPaw{LeftPawRest};
     Spring2D rightPaw{RightPawRest};
@@ -1018,21 +1019,21 @@ public:
             walkBlend.target = gate;
             walkBlend.step(dt, 200.0f, 22.0f);
             float wb = std::clamp(walkBlend.value, 0.0f, 1.0f);
-            float freq = std::clamp(1.10f + walkSpeedCanvas * 0.024f, 1.55f, 2.05f);  // 步频 1.55~2.05Hz，比原先慢一档，步子迈得更开
+            float freq = std::clamp(1.35f + walkSpeedCanvas * 0.020f, 1.85f, 2.40f);  // 步频 1.85~2.40Hz：小碎步快频，步幅小才像猫小跑
             if (gate > 0.5f) {
                 gaitPhase = std::fmod(gaitPhase + dt * freq * 6.2831853f, 6.2831853f);
             }
-            walkBob = wb * std::sin(gaitPhase * 2.0f + 0.6f) * 1.1f;
+            walkBob = wb * std::sin(gaitPhase * 2.0f + 0.6f) * 1.7f;   // 躯干随步频轻微起伏（小跑颠动感）
             // 四足重心左右转移：与步频同步的 ±3° 滚转，wb=0 时归零
             bodyRoll.target = wb * std::sin(gaitPhase) * 0.052f;
             if (wb > 0.002f) {
                 const float kPi     = 3.14159265f;
                 const float kDuty   = 0.62f;   // 支撑相占整周期比例（trot 60% 左右最稳）
-                const float liftF   = 7.0f;    // 前爪抬腿高度（画布单位，向上为负）；抬得太低时前腿像根竖杆在抖
-                const float liftH   = 6.0f;    // 后爪抬腿高度
+                const float liftF   = 6.5f;    // 前爪抬腿高度（向上为负）
+                const float liftH   = 5.5f;    // 后爪抬腿高度
                 // 步幅按真实速度反推：支撑相内脚掌必须恰好以体速后移，否则就是滑步/踩空。
-                // 再乘 1.15 补偿弹簧滞后：脚掌实际只跑出目标幅度的约八成，不补就会踩不上体速。
-                float halfStride = std::clamp(walkSpeedCanvas / freq * kDuty * 0.5f, 2.0f, 8.0f) * 1.15f;
+                // 步幅上限收紧到 4.5：步幅一大腿就被拉长成"高跷"，正面视角靠快频小步出速度。
+                float halfStride = std::clamp(walkSpeedCanvas / freq * kDuty * 0.5f, 2.0f, 6.0f);
                 auto gaitPoint = [&](Pt rest, float phase, float lift) {
                     float c = std::fmod(phase, 6.2831853f);
                     if (c < 0.0f) c += 6.2831853f;
@@ -1054,8 +1055,8 @@ public:
                 // 后爪同时外摆，跟外扩后的后髋对齐，避免腿斜成劈叉
                 Pt fRestL = { LeftPawRest.x,       LeftPawRest.y       + wb * WalkFootReachF };
                 Pt fRestR = { RightPawRest.x,      RightPawRest.y      + wb * WalkFootReachF };
-                Pt hRestL = { BackLeftPawRest.x  - wb * 20.0f, BackLeftPawRest.y  + wb * WalkFootReachH };
-                Pt hRestR = { BackRightPawRest.x + wb * 20.0f, BackRightPawRest.y + wb * WalkFootReachH };
+                Pt hRestL = { BackLeftPawRest.x  - wb * WalkHindSplay, BackLeftPawRest.y  + wb * WalkFootReachH };
+                Pt hRestR = { BackRightPawRest.x + wb * WalkHindSplay, BackRightPawRest.y + wb * WalkFootReachH };
                 // 行走时左前爪若正在鼠标/数位笔跟随，不要用步态点覆盖它的 target，
                 // 否则行走期间的鼠标反馈会被步态顶掉（键盘键入态同理）。
                 if (!leftPawTyping && !leftPawOnMouse) leftPaw.setTarget(gaitPoint(fRestL, gaitPhase, liftF));
@@ -1092,7 +1093,10 @@ public:
         }
         bodyShiftX.target = std::clamp(targetShiftX, -16.0f, 16.0f);
         bodyTilt.target = std::clamp(targetBodyTilt, -0.12f, 0.12f) + scruffSwing.value * scruff;
-        bodySquash.target = 1.0f - hunt * 0.11f + scruff * 0.16f;
+        // 行走时躯干下沉压扁（低伏四足），并按步频做轻微纵向浮动，避免“直立行走”的观感
+        float wbSq = std::clamp(walkBlend.value, 0.0f, 1.0f);
+        bodySquash.target = 1.0f - hunt * 0.11f + scruff * 0.16f - wbSq * 0.16f
+            + wbSq * std::sin(gaitPhase * 2.0f + 0.6f) * 0.018f;
         headOffsetY.target = ((leftPawTyping || rightPawTyping) ? 3.5f : (sleepiness * 5.0f + hunt * 10.5f))
             - scruff * 10.0f;
         earFold.target = std::max(petHeadIntensity * 0.7f, petBodyIntensity * 0.45f) + sleepiness * 0.25f - hunt * 0.18f
