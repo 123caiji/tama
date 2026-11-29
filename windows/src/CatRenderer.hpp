@@ -144,16 +144,16 @@ public:
     static void quadLegStroke(Gdiplus::Graphics& g, float rootX, float rootY, float footX, float footY,
                               float rootW, float footW, Gdiplus::Color c, float kneeDir) {
         using namespace Gdiplus;
-        float kneeX = rootX + (footX - rootX) * 0.28f + 10.5f * kneeDir;
-        float kneeY = rootY + (footY - rootY) * 0.56f;
+        float kneeX = rootX + (footX - rootX) * 0.30f + 8.0f * kneeDir;
+        float kneeY = rootY + (footY - rootY) * 0.50f;
         Pen up(c, rootW), lo(c, footW);
         up.SetStartCap(LineCapRound); up.SetEndCap(LineCapRound);
         lo.SetStartCap(LineCapRound); lo.SetEndCap(LineCapRound);
         GraphicsPath upper;
-        upper.AddBezier(rootX, rootY, rootX + 3.0f, rootY + (kneeY - rootY) * 0.45f,
-                        kneeX - 3.0f, kneeY - 3.0f, kneeX, kneeY);
+        upper.AddBezier(rootX, rootY, rootX + 4.5f * kneeDir, rootY + (kneeY - rootY) * 0.40f,
+                        kneeX - 2.5f * kneeDir, kneeY - 4.0f, kneeX, kneeY);
         GraphicsPath lower;
-        lower.AddBezier(kneeX, kneeY, kneeX - 1.5f, kneeY + 7.0f, footX + 1.0f, footY - 8.0f, footX, footY);
+        lower.AddBezier(kneeX, kneeY, kneeX - 2.0f * kneeDir, kneeY + 7.5f, footX + 2.0f * kneeDir, footY - 8.5f, footX, footY);
         g.DrawPath(&up, &upper);
         g.DrawPath(&lo, &lower);
         SolidBrush paw(c);
@@ -166,35 +166,31 @@ public:
         auto WA = [&](const Color& c) {
             return Color((BYTE)std::clamp(c.GetA() * w, 0.0f, 255.0f), c.GetR(), c.GetG(), c.GetB());
         };
-        // 侧视整体按坐姿视觉高度归一到相近体量（贴地放大，不改变落点）
-        GraphicsState qScale = g.Save();
-        g.TranslateTransform(anchorX, groundY);
-        g.ScaleTransform(1.42f, 1.42f);
-        g.TranslateTransform(-anchorX, -groundY);
         Color base = col(skin.palette.body);
         bool dark = base.GetR() + base.GetG() + base.GetB() < 210;
-        Color nearLimb = WA(shadeCol(base, dark ? 2.30f : 0.88f));
-        Color farLimb  = Color((BYTE)std::clamp(150.0f * w, 0.0f, 255.0f),
-                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetR(),
-                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetG(),
-                             (BYTE)shadeCol(base, dark ? 0.55f : 1.35f).GetB());
-        Color tailCol  = WA(col(skin.palette.tail));
-        Color bodyCol  = WA(base);
+        Color nearLimb = WA(shadeCol(base, dark ? 1.75f : 0.86f));
+        Color farLimbRaw = shadeCol(base, dark ? 0.42f : 1.35f);
+        Color farLimb  = Color((BYTE)std::clamp(235.0f * w, 0.0f, 255.0f),
+                               farLimbRaw.GetR(), farLimbRaw.GetG(), farLimbRaw.GetB());
+        Color tailCol = WA(col(skin.palette.tail));
+        Color bodyCol = WA(base);
 
-        float bodyCY = groundY - 66.0f + physics.walkBob * 0.5f;
-        const float bodySwayX = std::sin(physics.gaitPhase * 2.0f) * 1.6f;
-        const float bodyRX = 54.0f, bodyRY = 29.0f;
-        const float cx = anchorX + bodySwayX;
-        const float frontRootX = cx + 34.0f;
-        const float hindRootX  = cx - 38.0f;
-        const float rootY = bodyCY + bodyRY - 4.0f;
+        const float bob = physics.walkBob;
+        const float cx = anchorX + std::sin(physics.gaitPhase * 2.0f) * 1.3f;
+
+        // 正视四足站立比例（对照参考图：总高≈150px，腿≈30%，躯干≈33%，头+耳≈37%）
+        const float hipY   = groundY - 63.0f + bob * 0.30f;
+        const float bodyCY = groundY - 74.0f + bob * 0.55f;
+        const float bodyRX = 31.0f, bodyRY = 19.0f;
+        const float headCY = groundY - 116.0f + bob * 0.85f;
+        const float headR  = 20.0f;
 
         float cyc = physics.gaitPhase / 6.2831853f;
         cyc -= std::floor(cyc);
 
         auto legAt = [&](float phase, float rx, float reach, Color c, float rw, float fw, float kneeDir) {
             float s = phase - std::floor(phase);
-            const float duty = 0.56f;
+            const float duty = 0.58f;
             float dx, lift;
             if (s < duty) {
                 float u = s / duty;
@@ -204,68 +200,86 @@ public:
                 float u = (s - duty) / (1.0f - duty);
                 float e = u * u * (3.0f - 2.0f * u);
                 dx = -reach + 2.0f * reach * e;
-                lift = 13.0f * std::sin(3.14159265f * u);
+                lift = 10.0f * std::sin(3.14159265f * u);
             }
-            quadLegStroke(g, rx, rootY, rx + dx, groundY - lift, rw, fw, c, kneeDir);
+            quadLegStroke(g, rx, hipY, rx + dx, groundY - lift, rw, fw, c, kneeDir);
         };
 
-        // 远侧腿（后远 + 前近 同相；对角小跑）
-        legAt(cyc + 0.5f, hindRootX - 6.0f, 20.0f, farLimb, 9.5f, 7.5f, -1.0f);
-        legAt(cyc, frontRootX + 6.0f, 18.0f, farLimb, 9.0f, 7.0f, 1.0f);
+        // 远侧（后腿，内侧一对，先画形成层次）
+        legAt(cyc,       cx - 11.0f,  9.0f, farLimb,  7.0f, 6.0f, -1.0f);
+        legAt(cyc + 0.5f, cx + 11.0f,  9.0f, farLimb,  7.0f, 6.0f,  1.0f);
 
-        // 尾巴：从臀部向后上方翘起
+        // 尾巴：自躯干一侧向后上方翘起
         {
-            Pen tp(tailCol, 12.0f);
+            Pen tp(tailCol, 11.0f);
             tp.SetStartCap(LineCapRound); tp.SetEndCap(LineCapRound);
             GraphicsPath tail;
             float wag = std::sin(physics.gaitPhase * 0.5f) * 3.0f;
-            tail.AddBezier(cx - bodyRX + 12.0f, bodyCY + 5.0f,
-                           cx - 62.0f, bodyCY + 6.0f + wag,
-                           cx - 70.0f, bodyCY - 12.0f + wag,
-                           cx - 58.0f, bodyCY - 34.0f + wag);
+            float tx0 = cx - bodyRX + 4.0f, ty0 = bodyCY + 6.0f;
+            tail.AddBezier(tx0, ty0,
+                           tx0 - 12.0f, ty0 + 14.0f + wag * 0.4f,
+                           tx0 - 20.0f, groundY - 30.0f + wag,
+                           tx0 - 24.0f, groundY - 12.0f + wag);
             g.DrawPath(&tp, &tail);
         }
 
-        // 躯干（背线平直、腹部略垂、臀部圆隆，避免正椭圆的「老鼠」观感）
+        // 躯干：竖椭圆（略上宽下窄）
         {
-            GraphicsPath bp;
-            bp.AddBezier(cx - 50.0f, bodyCY - 16.0f, cx - 44.0f, bodyCY - 33.0f, cx - 12.0f, bodyCY - 31.0f, cx + 12.0f, bodyCY - 29.0f);
-            bp.AddBezier(cx + 12.0f, bodyCY - 29.0f, cx + 34.0f, bodyCY - 28.0f, cx + 48.0f, bodyCY - 22.0f, cx + 48.0f, bodyCY - 12.0f);
-            bp.AddBezier(cx + 48.0f, bodyCY - 12.0f, cx + 52.0f, bodyCY + 2.0f, cx + 40.0f, bodyCY + 21.0f, cx + 16.0f, bodyCY + 23.0f);
-            bp.AddBezier(cx + 16.0f, bodyCY + 23.0f, cx - 10.0f, bodyCY + 25.0f, cx - 38.0f, bodyCY + 23.0f, cx - 48.0f, bodyCY + 11.0f);
-            bp.AddBezier(cx - 48.0f, bodyCY + 11.0f, cx - 56.0f, bodyCY + 1.0f, cx - 54.0f, bodyCY - 7.0f, cx - 50.0f, bodyCY - 16.0f);
-            bp.CloseFigure();
             SolidBrush bb(bodyCol);
-            g.FillPath(&bb, &bp);
+            g.FillEllipse(&bb, cx - bodyRX, bodyCY - bodyRY, bodyRX * 2.0f, bodyRY * 2.0f);
+            g.FillEllipse(&bb, cx - bodyRX * 0.86f, bodyCY + bodyRY * 0.25f, bodyRX * 1.72f, bodyRY * 1.30f);
         }
 
-        // 头 + 耳
+        // 头 + 双耳 + 眼 + 鼻（正视）
         {
-            float hx = cx + 52.0f + std::sin(physics.gaitPhase * 2.0f + 0.9f) * 1.8f,
-              hy = bodyCY - 24.0f + physics.walkBob * 0.45f, hr = 26.0f;
-            // 脖子过渡
-            SolidBrush bb(bodyCol);
-            g.FillEllipse(&bb, cx + 20.0f, bodyCY - 46.0f, 52.0f, 48.0f);
-            float earTwitch = std::sin(physics.time * 3.1f) * 0.6f;
-            PointF earL[3] = { PointF(hx - 20.0f, hy - 14.0f), PointF(hx - 26.0f, hy - 44.0f + earTwitch), PointF(hx + 2.0f, hy - 22.0f) };
-            PointF earR[3] = { PointF(hx + 4.0f, hy - 22.0f), PointF(hx + 14.0f, hy - 46.0f + earTwitch), PointF(hx + 22.0f, hy - 12.0f) };
+            float earTwitch = std::sin(physics.time * 3.1f) * 1.1f;
             SolidBrush eb(bodyCol);
+            PointF earL[3] = { PointF(cx - 18.0f, headCY - 8.0f),
+                               PointF(cx - 25.0f, headCY - 40.0f + earTwitch),
+                               PointF(cx - 2.0f,  headCY - 17.0f) };
+            PointF earR[3] = { PointF(cx + 2.0f,  headCY - 17.0f),
+                               PointF(cx + 25.0f, headCY - 40.0f + earTwitch),
+                               PointF(cx + 18.0f, headCY - 8.0f) };
             g.FillPolygon(&eb, earL, 3);
             g.FillPolygon(&eb, earR, 3);
-            g.FillEllipse(&eb, hx - hr, hy - hr, hr * 2.0f, hr * 2.0f);
-            // 眼（黄绿）
-            SolidBrush eye(Color((BYTE)std::clamp(235.0f * w, 0.0f, 255.0f), 205, 214, 120));
-            g.FillEllipse(&eye, hx + 4.0f, hy - 8.0f, 7.5f, 10.5f);
-            // 鼻
-            SolidBrush nose(Color((BYTE)std::clamp(220.0f * w, 0.0f, 255.0f), 226, 158, 168));
-            PointF np[3] = { PointF(hx + 24.0f, hy + 4.0f), PointF(hx + 32.0f, hy + 5.0f), PointF(hx + 28.0f, hy + 10.0f) };
+            g.FillEllipse(&eb, cx - headR, headCY - headR, headR * 2.0f, headR * 2.0f);
+            Color eyeBase = col(skin.palette.iris);
+            // 虹膜过暗时提亮到可见的黄绿，避免黑猫皮肤下眼睛消失
+            int irR = eyeBase.GetR(), irG = eyeBase.GetG(), irB = eyeBase.GetB();
+            if (irR + irG + irB < 300) { irR = 208; irG = 214; irB = 122; }
+            SolidBrush eye(Color((BYTE)std::clamp(250.0f * w, 0.0f, 255.0f), (BYTE)irR, (BYTE)irG, (BYTE)irB));
+            g.FillEllipse(&eye, cx - 13.0f, headCY - 6.0f, 8.0f, 10.0f);
+            g.FillEllipse(&eye, cx + 5.0f,  headCY - 6.0f, 8.0f, 10.0f);
+            // 竖瞳
+            SolidBrush pupil(Color((BYTE)std::clamp(235.0f * w, 0.0f, 255.0f), 24, 26, 20));
+            g.FillEllipse(&pupil, cx - 10.0f, headCY - 5.0f, 2.6f, 8.0f);
+            g.FillEllipse(&pupil, cx + 7.5f,  headCY - 5.0f, 2.6f, 8.0f);
+            // 眼睛高光
+            SolidBrush hl(Color((BYTE)std::clamp(200.0f * w, 0.0f, 255.0f), 250, 250, 245));
+            g.FillEllipse(&hl, cx - 11.5f, headCY - 4.5f, 3.2f, 3.6f);
+            g.FillEllipse(&hl, cx + 6.5f,  headCY - 4.5f, 3.2f, 3.6f);
+            // 白色胡须（左右各两根，向外下方展开）
+            {
+                Color wc((BYTE)std::clamp(210.0f * w, 0.0f, 255.0f), 238, 238, 232);
+                Pen wp(wc, 1.6f);
+                wp.SetStartCap(LineCapRound); wp.SetEndCap(LineCapRound);
+                GraphicsPath ws;
+                float wy = headCY + 11.0f;
+                ws.AddLine(cx - 6.0f, wy, cx - 24.0f, wy - 3.0f);
+                ws.AddLine(cx - 6.0f, wy + 4.0f, cx - 23.0f, wy + 8.0f);
+                ws.AddLine(cx + 6.0f, wy, cx + 24.0f, wy - 3.0f);
+                ws.AddLine(cx + 6.0f, wy + 4.0f, cx + 23.0f, wy + 8.0f);
+                g.DrawPath(&wp, &ws);
+            }
+            Color noseC = col(skin.palette.nose);
+            SolidBrush nose(Color((BYTE)std::clamp(230.0f * w, 0.0f, 255.0f), noseC.GetR(), noseC.GetG(), noseC.GetB()));
+            PointF np[3] = { PointF(cx - 4.0f, headCY + 9.0f), PointF(cx + 4.0f, headCY + 9.0f), PointF(cx, headCY + 14.0f) };
             g.FillPolygon(&nose, np, 3);
         }
 
-        // 近侧腿（最后画，压在躯干前）
-        legAt(cyc, hindRootX, 20.0f, nearLimb, 11.0f, 8.8f, -1.0f);
-        legAt(cyc + 0.5f, frontRootX, 18.0f, nearLimb, 10.5f, 8.4f, 1.0f);
-        g.Restore(qScale);
+        // 近侧（前腿，外侧一对，最后画）
+        legAt(cyc + 0.5f, cx - 23.0f, 11.0f, nearLimb,  8.5f, 7.0f, -1.0f);
+        legAt(cyc,        cx + 23.0f, 11.0f, nearLimb,  8.5f, 7.0f,  1.0f);
     }
 
     static void draw(Gdiplus::Graphics& g, const CatPhysics& physics, const CatSettings& settings, const SkinSpec& skin) {
@@ -339,7 +353,7 @@ public:
         drawWithLayerAlpha(g, deskAlpha, [&](Gdiplus::Graphics& lg) { Gdiplus::GraphicsState dsk = lg.Save(); lg.TranslateTransform(0.0f, scruffS * 28.0f); drawKeyboard(lg, physics, settings.keyboardTheme, settings.eyeTheme, settings.showKeyLegends, settings.keyboardMarquee); lg.Restore(dsk); });
 
         // 行走：切换为侧视四足剪影（正视骨架无法表达四足步态）
-        if (poseW >= 0.55f && scruff < 0.02f) {
+        if (poseW >= 0.50f && scruff < 0.02f) {
             drawQuadrupedSide(g, seatX, 247.0f, physics, skin, poseW);
             g.Restore(flipState);
             return;
