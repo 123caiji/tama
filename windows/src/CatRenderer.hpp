@@ -352,9 +352,28 @@ public:
         // 2. Mini 65% Mechanical Keyboard (facing cat) + Backlit Glow
         drawWithLayerAlpha(g, deskAlpha, [&](Gdiplus::Graphics& lg) { Gdiplus::GraphicsState dsk = lg.Save(); lg.TranslateTransform(0.0f, scruffS * 28.0f); drawKeyboard(lg, physics, settings.keyboardTheme, settings.eyeTheme, settings.showKeyLegends, settings.keyboardMarquee); lg.Restore(dsk); });
 
-        // 行走：切换为侧视四足剪影（正视骨架无法表达四足步态）
+        // 行走：完全照搬「被提起」悬吊造型（同一绘制链路），仅用步态相位驱动四肢跨步
         if (poseW >= 0.50f && scruff < 0.02f) {
-            drawQuadrupedSide(g, seatX, 247.0f, physics, skin, poseW);
+            GraphicsState walkState = g.Save();
+            // 悬吊造型本身是侧向（头在 x=112、尾在 x=270），朝向必须由行走方向决定：
+            // 外层已按 (flipHorizontal != walkFlip) 镜像过一次，这里按需再镜像，使「左走头朝左、右走头朝右」
+            const float cShape = 196.0f;                                  // 悬吊造型的视觉中心
+            const float aSeat   = CatPhysics::SeatAnchor.x;               // 落座锚点
+            const float wCanvas = CatPhysics::CanvasWidth;
+            bool outerFlip = (settings.flipHorizontal != walkFlip);
+            bool secondFlip = (outerFlip == walkFlip);
+            // 平移量按「外层是否已镜像 × 是否再镜像」四种组合反解，保证造型视觉中心落在落座锚点上
+            const float mirrorSpan = 2.0f * cShape - wCanvas;               // 二次镜像与外层镜像中心之差
+            float walkDx;
+            if (!outerFlip) walkDx = secondFlip ? (2.0f * cShape - cShape - aSeat) : (aSeat - cShape);
+            else            walkDx = secondFlip ? (aSeat - cShape + mirrorSpan) : ((wCanvas - cShape) - aSeat);
+            if (secondFlip) {
+                g.TranslateTransform(2.0f * cShape, 0.0f);
+                g.ScaleTransform(-1.0f, 1.0f);
+            }
+            g.TranslateTransform(walkDx, 247.0f - 228.0f + physics.walkBob);
+            drawNativeScruffDragCat(g, physics, skin, settings.eyeTheme, 1.0f, physics.gaitPhase);
+            g.Restore(walkState);
             g.Restore(flipState);
             return;
         }
@@ -3336,12 +3355,17 @@ static bool isMilkMark(const SkinMark& mark) {
         const CatPhysics& physics,
         const SkinSpec& skin,
         EyeColorTheme eyeTheme,
-        float lift
+        float lift,
+        float walkPhase = -1.0f
     ) {
         using namespace Gdiplus;
         float liftS = smoothstepf(0.0f, 1.0f, lift);
+        // walkPhase >= 0：行走模式。完全复用本悬吊造型，仅用步态相位驱动四肢跨步
+        bool walkMode = walkPhase >= 0.0f;
         float startle = 0.0f;
-        if (physics.isScruffDragging_) {
+        if (walkMode) {
+            startle = 0.0f;
+        } else if (physics.isScruffDragging_) {
             if (physics.scruffHoldTime < 0.14f) {
                 startle = 1.0f;
             } else {
@@ -3355,8 +3379,8 @@ static bool isMilkMark(const SkinMark& mark) {
         float swingY = std::clamp(physics.scruffSwingY.value, -0.80f, 0.80f);
         float tailSwing = std::clamp(physics.scruffTailSwing.value, -1.25f, 1.25f);
         float idleSway = std::sin(physics.time * 4.2f) * 0.045f * (1.0f - startle);
-        float limbSwing = swingH * (1.0f - startle * 0.32f) + idleSway;
-        float upBillow = std::max(0.0f, -swingY);
+        float limbSwing = walkMode ? (idleSway * 0.6f) : (swingH * (1.0f - startle * 0.32f) + idleSway);
+        float upBillow = walkMode ? 0.0f : std::max(0.0f, -swingY);
 
         const SkinPalette& pal = skin.palette;
         const Build& bd = buildOf(skin);
@@ -3368,7 +3392,9 @@ static bool isMilkMark(const SkinMark& mark) {
             : (pal.outline.set ? col(pal.outline) : Color(71, 46, 38, 31));
 
         float baseShiftX = physics.bodyShiftX.value - swingH * 11.0f;
-        float liftY = -liftS * 12.0f + swingY * 7.5f + std::sin(physics.time * 3.8f) * 2.0f * (1.0f - startle);
+        float liftY = walkMode
+            ? (std::sin(physics.time * 3.8f) * 1.1f)
+            : (-liftS * 12.0f + swingY * 7.5f + std::sin(physics.time * 3.8f) * 2.0f * (1.0f - startle));
         Pt headCenter = { 112.0f + baseShiftX, lerpF(140.0f, 160.0f, startle) + liftY };
         Pt backCenter = { 200.0f + baseShiftX, lerpF(152.0f, 176.0f, startle) + liftY };
         float cheekHalfW = bd.cheekHalfW * skin.shape.cheekFullness * hs;
@@ -3430,7 +3456,7 @@ static bool isMilkMark(const SkinMark& mark) {
             float startW, endW, bendX;
             bool isBehindBody;
         };
-        auto makeLimb = [&](Pt rootA, Pt tipA, Pt rootB, Pt tipB, float w0, float w1, float bendX, float swingScale, float splayDir, bool isBehindBody = false) -> DragLimb {
+        auto makeLimb = [&](Pt rootA, Pt tipA, Pt rootB, Pt tipB, float w0, float w1, float bendX, float swingScale, float splayDir, bool isBehindBody = false, float gaitOffset = 0.0f, float gaitAmp = 1.0f) -> DragLimb {
             Pt r = lerpPt(rootA, rootB, startle);
             Pt baseTip = lerpPt(tipA, tipB, startle);
             float lenFactor = 1.0f + swingY * 0.17f;
@@ -3439,29 +3465,39 @@ static bool isMilkMark(const SkinMark& mark) {
                 r.y + (baseTip.y - r.y) * lenFactor - upBillow * 7.0f
             };
             float ang = limbSwing * swingScale + upBillow * 0.24f * splayDir;
+            float bendDrive = limbSwing;
+            if (walkMode) {
+                // 行走：对角小跑相位前后摆腿，抬脚时回收腿部形成真实跨步而非滑行
+                float phase = std::sin(walkPhase + gaitOffset);
+                float lift = std::max(0.0f, phase);
+                float shrink = 1.0f - lift * 0.09f * gaitAmp;
+                ang += phase * 0.34f * gaitAmp;
+                stretched = { r.x + (stretched.x - r.x) * shrink, r.y + (stretched.y - r.y) * shrink };
+                bendDrive = phase * 0.6f * gaitAmp;
+            }
             Pt t = rot(stretched, r, ang);
-            float dynBendX = bendX + limbSwing * 14.0f * swingScale;
+            float dynBendX = bendX + bendDrive * 14.0f * swingScale;
             return { r, t, w0, w1, dynBendX, isBehindBody };
         };
         DragLimb backLeftLimb = makeLimb(
             { 220.0f + baseShiftX, 174.0f + liftY }, { 216.0f + baseShiftX, 218.0f + liftY },
             { 204.0f + baseShiftX, 194.0f + liftY }, { 196.0f + baseShiftX, 222.0f + liftY },
-            15.5f, 12.5f, -2.0f, 0.66f, -0.25f, true
+            15.5f, 12.5f, -2.0f, 0.66f, -0.25f, true, 3.14159265f, 0.95f
         );
         DragLimb backRightLimb = makeLimb(
             { 248.0f + baseShiftX, 166.0f + liftY }, { 247.0f + baseShiftX, 224.0f + liftY },
             { 252.0f + baseShiftX, 188.0f + liftY }, { 262.0f + baseShiftX, 226.0f + liftY },
-            20.5f, 15.5f, 4.0f, 0.78f, 1.0f
+            20.5f, 15.5f, 4.0f, 0.78f, 1.0f, false, 0.0f, 1.0f
         );
         DragLimb frontLeftLimb = makeLimb(
             { 112.0f + baseShiftX, 168.0f + liftY }, { 105.0f + baseShiftX, 226.0f + liftY },
             { 112.0f + baseShiftX, 188.0f + liftY }, { 98.0f + baseShiftX, 224.0f + liftY },
-            19.5f, 15.0f, -3.5f, 0.72f, -1.0f
+            19.5f, 15.0f, -3.5f, 0.72f, -1.0f, false, 0.0f, 1.05f
         );
         DragLimb frontRightLimb = makeLimb(
             { 144.0f + baseShiftX, 170.0f + liftY }, { 142.0f + baseShiftX, 228.0f + liftY },
             { 150.0f + baseShiftX, 190.0f + liftY }, { 162.0f + baseShiftX, 226.0f + liftY },
-            20.0f, 15.5f, 3.0f, 0.76f, 0.35f
+            20.0f, 15.5f, 3.0f, 0.76f, 0.35f, false, 3.14159265f, 1.05f
         );
 
         auto buildLimbPaths = [](const DragLimb& limb, GraphicsPath& closed, GraphicsPath& rim, GraphicsPath& ink) {
