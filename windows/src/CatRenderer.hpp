@@ -3395,12 +3395,21 @@ static bool isMilkMark(const SkinMark& mark) {
         float liftY = walkMode
             ? (std::sin(physics.time * 3.8f) * 1.1f)
             : (-liftS * 12.0f + swingY * 7.5f + std::sin(physics.time * 3.8f) * 2.0f * (1.0f - startle));
-        Pt headCenter = { 112.0f + baseShiftX, lerpF(140.0f, 160.0f, startle) + liftY };
-        Pt backCenter = { 200.0f + baseShiftX, lerpF(152.0f, 176.0f, startle) + liftY };
-        float cheekHalfW = bd.cheekHalfW * skin.shape.cheekFullness * hs;
-        float crownY = bd.crownBaseY * hs;
-        float cheekY = bd.cheekY * hs;
-        float chinY = 33.0f * hs;
+        // 行走模式比例定稿：躯干保持满体量（torsoK=1.00，不做垂直压缩），
+        // 头部按 0.88 微缩并右移 10px、下压 8px 贴身，头身比与露腿段更接近真猫。
+        const float torsoMidY = 148.0f;                  // 躯干压缩中轴 y
+        const float torsoK   = walkMode ? 1.00f : 1.0f;  // 躯干垂直比例：1.00 = 原厚度
+        const float headK    = walkMode ? 0.88f : 1.0f;  // 头部缩放
+        const float headDX   = walkMode ? 10.0f : 0.0f;  // 头部水平偏移（正值向躯干）
+        const float headDY   = walkMode ? 8.0f  : 0.0f;  // 头部垂直偏移（正值下压）
+        auto bY = [&](float y) { return torsoMidY + (y - torsoMidY) * torsoK; };
+
+        Pt headCenter = { 112.0f + baseShiftX + headDX, lerpF(140.0f, 160.0f, startle) + liftY + headDY };
+        Pt backCenter = { 200.0f + baseShiftX, bY(lerpF(152.0f, 176.0f, startle)) + liftY };
+        float cheekHalfW = bd.cheekHalfW * skin.shape.cheekFullness * hs * headK;
+        float crownY = bd.crownBaseY * hs * headK;
+        float cheekY = bd.cheekY * hs * headK;
+        float chinY = 33.0f * hs * headK;
 
         auto rot = [](Pt pt, Pt pivot, float angle) -> Pt {
             float dx = pt.x - pivot.x, dy = pt.y - pivot.y;
@@ -3409,13 +3418,13 @@ static bool isMilkMark(const SkinMark& mark) {
         };
 
         // 1. Smooth, plush dangling cat body: continuous gentle convex arch from upper nape to rump (no concave neck dent, BOTH ears clear!)
-        Pt neckNape   = { headCenter.x + cheekHalfW * 0.36f, headCenter.y - 18.0f * hs };
-        Pt scruffPeak = { 184.0f + baseShiftX, lerpF(108.0f, 134.0f, startle) + liftY };
-        Pt rumpRight  = { 270.0f + baseShiftX + (bw - 1.0f) * 10.0f, lerpF(154.0f, 186.0f, startle) + liftY };
-        Pt bellyRight = { 242.0f + baseShiftX, lerpF(188.0f, 212.0f, startle) + liftY };
-        Pt bellyLeft  = { 124.0f + baseShiftX, lerpF(186.0f, 206.0f, startle) + liftY };
-        Pt chestLeft  = { 100.0f + baseShiftX, lerpF(166.0f, 188.0f, startle) + liftY };
-        Pt neckFront  = { headCenter.x - cheekHalfW * 0.56f, headCenter.y + 10.0f * hs };
+        Pt neckNape   = { headCenter.x + cheekHalfW * 0.36f, headCenter.y - 18.0f * hs * headK };
+        Pt scruffPeak = { 184.0f + baseShiftX, bY(lerpF(108.0f, 134.0f, startle)) + liftY };
+        Pt rumpRight  = { 270.0f + baseShiftX + (bw - 1.0f) * 10.0f, bY(lerpF(154.0f, 186.0f, startle)) + liftY };
+        Pt bellyRight = { 242.0f + baseShiftX, bY(lerpF(188.0f, 212.0f, startle)) + liftY };
+        Pt bellyLeft  = { 124.0f + baseShiftX, bY(lerpF(186.0f, 206.0f, startle)) + liftY };
+        Pt chestLeft  = { 100.0f + baseShiftX, bY(lerpF(166.0f, 188.0f, startle)) + liftY };
+        Pt neckFront  = { headCenter.x - cheekHalfW * 0.56f, headCenter.y + 10.0f * hs * headK };
         GraphicsPath backPath;
         {
             PointF p0(neckNape.x, neckNape.y);
@@ -3425,17 +3434,17 @@ static bool isMilkMark(const SkinMark& mark) {
             PointF p4(bellyLeft.x, bellyLeft.y);
             PointF p5(chestLeft.x, chestLeft.y);
             PointF p6(neckFront.x, neckFront.y);
-            backPath.AddBezier(p0, PointF(headCenter.x + cheekHalfW * 0.86f, lerpF(116.0f, 140.0f, startle) + liftY), PointF(scruffPeak.x - 22.0f, scruffPeak.y - 1.0f), p1);
-            backPath.AddBezier(p1, PointF(scruffPeak.x + 42.0f, scruffPeak.y + 2.0f), PointF(rumpRight.x + 2.0f, lerpF(118.0f, 152.0f, startle) + liftY), p2);
-            backPath.AddBezier(p2, PointF(rumpRight.x - 2.0f, lerpF(178.0f, 208.0f, startle) + liftY), PointF(bellyRight.x + 22.0f, bellyRight.y), p3);
-            backPath.AddBezier(p3, PointF(208.0f + baseShiftX, lerpF(184.0f, 208.0f, startle) + liftY), PointF(162.0f + baseShiftX, lerpF(184.0f, 208.0f, startle) + liftY), p4);
-            backPath.AddBezier(p4, PointF(108.0f + baseShiftX, lerpF(182.0f, 204.0f, startle) + liftY), PointF(98.0f + baseShiftX, lerpF(176.0f, 198.0f, startle) + liftY), p5);
-            backPath.AddBezier(p5, PointF(100.0f + baseShiftX, lerpF(156.0f, 178.0f, startle) + liftY), PointF(neckFront.x - 2.0f, neckFront.y + 10.0f), p6);
+            backPath.AddBezier(p0, PointF(headCenter.x + cheekHalfW * 0.86f, bY(lerpF(116.0f, 140.0f, startle)) + liftY), PointF(scruffPeak.x - 22.0f, scruffPeak.y - 1.0f), p1);
+            backPath.AddBezier(p1, PointF(scruffPeak.x + 42.0f, scruffPeak.y + 2.0f), PointF(rumpRight.x + 2.0f, bY(lerpF(118.0f, 152.0f, startle)) + liftY), p2);
+            backPath.AddBezier(p2, PointF(rumpRight.x - 2.0f, bY(lerpF(178.0f, 208.0f, startle)) + liftY), PointF(bellyRight.x + 22.0f, bellyRight.y), p3);
+            backPath.AddBezier(p3, PointF(208.0f + baseShiftX, bY(lerpF(184.0f, 208.0f, startle)) + liftY), PointF(162.0f + baseShiftX, bY(lerpF(184.0f, 208.0f, startle)) + liftY), p4);
+            backPath.AddBezier(p4, PointF(108.0f + baseShiftX, bY(lerpF(182.0f, 204.0f, startle)) + liftY), PointF(98.0f + baseShiftX, bY(lerpF(176.0f, 198.0f, startle)) + liftY), p5);
+            backPath.AddBezier(p5, PointF(100.0f + baseShiftX, bY(lerpF(156.0f, 178.0f, startle)) + liftY), PointF(neckFront.x - 2.0f, neckFront.y + 10.0f), p6);
             backPath.CloseFigure();
         }
 
         // 2. Expressive drooping/whipping tail embedded firmly inside rump, trailing & billowing with 2D drag velocity!
-        Pt tailPivot = { rumpRight.x - 10.0f, lerpF(152.0f, 182.0f, startle) + liftY };
+        Pt tailPivot = { rumpRight.x - 10.0f, bY(lerpF(152.0f, 182.0f, startle)) + liftY };
         float tailLen = 84.0f * skin.shape.tailLength * (1.0f + swingY * 0.15f);
         float tailW = std::max(8.5f, bd.tailWidth * skin.shape.tailThickness * 1.12f);
         float rawTailAng = (tailSwing * (1.0f - startle * 0.25f) + idleSway * 1.4f) * 0.88f;
@@ -3480,23 +3489,23 @@ static bool isMilkMark(const SkinMark& mark) {
             return { r, t, w0, w1, dynBendX, isBehindBody };
         };
         DragLimb backLeftLimb = makeLimb(
-            { 220.0f + baseShiftX, 174.0f + liftY }, { 216.0f + baseShiftX, 218.0f + liftY },
-            { 204.0f + baseShiftX, 194.0f + liftY }, { 196.0f + baseShiftX, 222.0f + liftY },
+            { 220.0f + baseShiftX, bY(174.0f) + liftY }, { 216.0f + baseShiftX, 218.0f + liftY },
+            { 204.0f + baseShiftX, bY(194.0f) + liftY }, { 196.0f + baseShiftX, 222.0f + liftY },
             15.5f, 12.5f, -2.0f, 0.66f, -0.25f, true, 3.14159265f, 0.95f
         );
         DragLimb backRightLimb = makeLimb(
-            { 248.0f + baseShiftX, 166.0f + liftY }, { 247.0f + baseShiftX, 224.0f + liftY },
-            { 252.0f + baseShiftX, 188.0f + liftY }, { 262.0f + baseShiftX, 226.0f + liftY },
+            { 248.0f + baseShiftX, bY(166.0f) + liftY }, { 247.0f + baseShiftX, 224.0f + liftY },
+            { 252.0f + baseShiftX, bY(188.0f) + liftY }, { 262.0f + baseShiftX, 226.0f + liftY },
             20.5f, 15.5f, 4.0f, 0.78f, 1.0f, false, 0.0f, 1.0f
         );
         DragLimb frontLeftLimb = makeLimb(
-            { 112.0f + baseShiftX, 168.0f + liftY }, { 105.0f + baseShiftX, 226.0f + liftY },
-            { 112.0f + baseShiftX, 188.0f + liftY }, { 98.0f + baseShiftX, 224.0f + liftY },
+            { 112.0f + baseShiftX, bY(168.0f) + liftY }, { 105.0f + baseShiftX, 226.0f + liftY },
+            { 112.0f + baseShiftX, bY(188.0f) + liftY }, { 98.0f + baseShiftX, 224.0f + liftY },
             19.5f, 15.0f, -3.5f, 0.72f, -1.0f, false, 0.0f, 1.05f
         );
         DragLimb frontRightLimb = makeLimb(
-            { 144.0f + baseShiftX, 170.0f + liftY }, { 142.0f + baseShiftX, 228.0f + liftY },
-            { 150.0f + baseShiftX, 190.0f + liftY }, { 162.0f + baseShiftX, 226.0f + liftY },
+            { 144.0f + baseShiftX, bY(170.0f) + liftY }, { 142.0f + baseShiftX, 228.0f + liftY },
+            { 150.0f + baseShiftX, bY(190.0f) + liftY }, { 162.0f + baseShiftX, 226.0f + liftY },
             20.0f, 15.5f, 3.0f, 0.76f, 0.35f, false, 3.14159265f, 1.05f
         );
 
