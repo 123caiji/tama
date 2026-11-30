@@ -1,7 +1,7 @@
 # 🐈 Tama
 
 > 一只自用的 Windows 桌面猫：**打字与鼠标操作实时反馈** + **数据驱动的皮肤系统** + **DSH 状态联动**。
-> 单文件原生实现（1.3 MB / 零运行时依赖 / 完全离线）。
+> 单文件原生实现（757 KB / 零运行时依赖 / 完全离线）。
 
 <p align="center">
   <sub>
@@ -13,13 +13,14 @@
 <p align="center">
   <img src="docs/media/demo-keycaps.gif" width="360" alt="键帽气泡：键名 / 组合键 / 鼠标分色" />
   <img src="docs/media/demo-robin.gif" width="360" alt="知更鸟 · 夜航皮肤" />
+  <img src="docs/media/demo-walk.gif" width="360" alt="真实行走：复用悬吊造型 + 步态相位驱动四肢" />
   <img src="docs/media/demo-scruff.gif" width="360" alt="后颈拖拽：悬空摆动 + 尾巴滞后" />
 </p>
 
 <p align="center">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D4?style=flat-square" />
   <img alt="c++" src="https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square" />
-  <img alt="size" src="https://img.shields.io/badge/binary-1.3%20MB-22c55e?style=flat-square" />
+  <img alt="size" src="https://img.shields.io/badge/binary-757%20KB-22c55e?style=flat-square" />
   <img alt="license" src="https://img.shields.io/badge/license-MIT-22c55e?style=flat-square" />
   <img alt="deps" src="https://img.shields.io/badge/runtime-zero%20dependency-818cf8?style=flat-square" />
 </p>
@@ -37,7 +38,33 @@
 | 🤖 | **DSH 状态联动** | 读本地状态文件：思考 / 干活 / 完成 / 出错 → 猫的表情与气泡随之变化（见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)） |
 | 🎨 | **数据驱动皮肤** | `.kurocat` 是 JSON（颜色 / 曲线分区 / 矢量花纹 / 体型），改数据就换猫；9 款内置 + 可导入 |
 | 🪟 | **透明置顶** | 逐像素透明分层窗口（`UpdateLayeredWindow`）+ 智能鼠标穿透 |
-| ⚡ | **轻量离线** | 1.3 MB 单文件、常驻 ≈30 MB、零依赖；**无任何出站请求** |
+| ⚡ | **轻量离线** | 757 KB 单文件、常驻 29–37 MB、零运行时依赖；**无任何出站请求**（实测 0 条 TCP/UDP 连接，见下节实测数据） |
+
+## 📊 实测性能
+
+下面所有数字都是在本机用仓库自带工具采样得到的，命令一并给出，可自行复现（口径：CPU 为**单核百分比**，即 100% = 占满 1 个逻辑核；内存为工作集 WorkingSetSize）。
+
+```bat
+tools\perf.exe tama.exe 8
+:: 输出：pid=... cpu_one_core=...% rss=...MB private=...MB
+:: 实现：CreateToolhelp32Snapshot 取 PID → 两次 GetProcessTimes 差值算 CPU → GetProcessMemoryInfo 取内存
+```
+
+采样环境：13th Gen Intel Core i7-1360P（16 逻辑核）/ Windows 11 Build 26300 / 显示缩放 124% / 正式版 `dist\tama.exe`。
+
+| 指标 | 实测值 | 测量方式 |
+|---|---|---|
+| 单文件体积 | **775,168 B（757 KB）** | `dir dist\tama.exe` |
+| 启动到可交互 | **0.435 / 0.453 / 0.474 / 0.478 s**（4 次） | `CreateProcess` → 窗口首次上屏 |
+| 常驻内存 | 静置 **35.8–37.2 MB**；行走 **28.8–29.2 MB** | `perf.exe` 采样 8 s |
+| CPU · 无输入静置 | **5.5%–5.9%**（单核） | 位置静止 + 无任何输入，采样 8 s |
+| CPU · 持续动画/交互 | **17.7%–32.6%**，偶发 46%–54% | 同上，采样期含行走/键帽动画 |
+| 出站网络连接 | **0 条** TCP / UDP | `netstat -ano` 按 PID 过滤 |
+| 运行时依赖 | 仅系统 DLL（`USER32/GDI32/SHELL32/WINMM/gdiplus` 等） | 导入表 |
+
+帧率按状态自适应（`windows/src/main.cpp` 的帧间隔策略）：**活跃 60 Hz、空闲 20 Hz、睡眠 10 Hz、隐藏 4 Hz**——空闲降帧是 CPU 占用下降的主因。
+
+关于波动的说明（不粉饰）：CPU 百分比对机器负载和采样窗口非常敏感，同一个 exe 在同一台机器上不同时刻可以从 **17.7% 量到 53.9%**，因此上表给的是区间而非单点；体积、内存、启动耗时、出站连接数是稳定量，可直接比对。
 
 ## 🎨 皮肤（9 款）
 

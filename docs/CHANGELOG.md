@@ -2,6 +2,26 @@
 
 > 回滚锚点：每个版本都留了 git tag，可直接 `git reset --hard <tag>`。
 
+## [v0.12.6 · 演示媒体与性能实测] · 2026-11-30
+
+**演示 GIF 全部按当前版本重新抓帧**（`UpdateLayeredWindow` 分层窗口用 `PrintWindow(.., 2)` 抓帧，非截图拼接）
+
+| 文件 | 规格 | 内容 |
+|---|---|---|
+| `docs/media/demo-keycaps.gif` | 360×360 · 34 帧 | 键帽气泡：抬手键帽浮起 + 落下 |
+| `docs/media/demo-robin.gif` | 360×360 · 30 帧 | 知更鸟·夜航皮肤（`CustomSkin` 指向 `robin.kurocat` 的 content-id） |
+| `docs/media/demo-walk.gif` | 360×360 · 30 帧 | **新增**：真实行走（`--wander-test` + `KC_WANDER_QUICK=1`，取连续 30 帧左行段） |
+
+**README 增补「📊 实测性能」章节**（可复现，附采样命令）
+
+- 单文件 775,168 B（757 KB）；启动 0.435–0.478 s（4 次）
+- 常驻内存：静置 35.8–37.2 MB / 行走 28.8–29.2 MB
+- CPU（单核百分比）：无输入静置 5.5–5.9%；持续动画 17.7–32.6%（偶发 46–54%，已注明波动）
+- 出站连接 0 条（`netstat -ano` 按 PID）；依赖仅系统 DLL
+- 采样工具：`tools/perf.exe tama.exe 8`（`GetProcessTimes` + `GetProcessMemoryInfo`）
+
+> 未改动任何运行时代码；本轮仅媒体与文档。`main.cpp` 中的临时抓帧钩子已 `git checkout` 还原并重新编译，`dist\tama.exe` 与源码一致。
+
 ## [v0.12.5 · 行走姿态定稿] · 2026-11-30
 
 **定稿参数**（`windows/src/CatRenderer.hpp` · `drawNativeScruffDragCat()` 行走分支，已固化为常量）
