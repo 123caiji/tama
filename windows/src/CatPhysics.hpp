@@ -215,6 +215,19 @@ struct FloatingKeycap {
     int kind = 0;
 };
 
+// ---- 对话气泡（借 dsh-pet 的 bubble-hold 语义，Tama 原生重写，非复制）----
+// 与键帽 FloatingKeycap 分工：键帽=按键/点击的瞬时反馈；气泡=一句话对话（可换行、可停留、会排队）
+struct PetBubble {
+    std::wstring text;
+    Pt    anchor   = { 180.0f, 96.0f };   // 尾巴尖角指向的画布坐标
+    float age      = 0.0f;
+    float lifetime = 3.2f;                // 总存在时长（含淡入淡出）
+    int   style    = 0;                   // 0=陈述 1=碎碎念(小声) 2=状态 3=警报
+    int   stateKind = -1;                 // 状态气泡的 0=思考 1=干活 2=完成 3=出错，用于左侧色点
+    float fontSize = 13.5f;
+    float maxWidth = 200.0f;
+};
+
 struct PurrSparkle {
     Pt position;
     Pt velocity;
@@ -356,6 +369,7 @@ public:
     std::unordered_map<PhysicalKey, float> keyGlow;
     bool modCtrl_ = false, modShift_ = false, modAlt_ = false, modWin_ = false;
     std::vector<FloatingKeycap> floatingKeycaps;
+    std::vector<PetBubble>      bubbles;   // 对话气泡（最多同时 3 条，超出顶掉最旧）
     std::vector<PurrSparkle> sparkles;
 
     float time = 0.0f;
@@ -495,6 +509,94 @@ public:
         const wchar_t* label = settings.isEnglish ? textsEn[state] : textsZh[state];
         Pt pt = { CanvasWidth * 0.5f, 92.0f };
         spawnFloatingKeycap(label, pt, nowSeconds(), 5 + state);
+    }
+
+    /// 碎碎念：把外部（LLM / 脚本）写入的一句话念成气泡，不改变身体状态
+    void triggerSay(const std::wstring& text) {
+        if (text.empty()) return;
+        pupilScale.target = 1.08f;
+        earTwitch.velocity += 0.8f;
+        Pt pt = { CanvasWidth * 0.5f, 96.0f };
+        spawnBubble(text, 1, -1, pt);   // style 1 = 小声碎碎念（小字号、窄气泡、停留更短）
+    }
+
+    /// 待办提醒：text 为待办正文（已裁剪），level 2=逾期 1=临期
+    void triggerTodo(const std::wstring& text, int level) {
+        sleepiness = 0.0f;
+        earTwitch.velocity += (level >= 2 ? -3.6f : 2.8f);
+        bodySquash.velocity -= (level >= 2 ? 1.6f : 0.9f);
+        tailCurl.velocity += 1.6f;
+        pupilScale.target = 1.12f;
+        Pt pt = { CanvasWidth * 0.5f, 118.0f };
+        spawnBubble(text, 3, level >= 2 ? 3 : -1, pt);   // style 3 = 警报气泡
+    }
+
+    /// 余额档位反应：tier 0=分文不剩 … 5=金袋叮当（六档，借鉴 dsh-pet）
+    void triggerBalanceTier(int tier, const CatSettings& settings) {
+        int t = tier < 0 ? 0 : (tier > 5 ? 5 : tier);
+        switch (t) {
+            case 5: earTwitch.velocity += 0.9f; pupilScale.target = 1.10f; break;
+            case 4: pupilScale.target = 1.04f; break;
+            case 3: headTilt.target = -0.06f; pupilScale.target = 1.00f; break;
+            case 2: earTwitch.velocity -= 1.2f; pupilScale.target = 0.96f; break;
+            case 1: earTwitch.velocity -= 2.2f; tailCurl.velocity -= 0.8f; break;
+            default: earTwitch.velocity -= 3.0f; tailCurl.velocity += 1.4f; pupilScale.target = 0.90f; break;
+        }
+        if (!settings.showKeyBadges) return;
+        static const wchar_t* zh[] = { L"分文不剩", L"袋空如洗", L"数金皱眉", L"尚有余粮", L"钱袋如常", L"金袋叮当" };
+        static const wchar_t* en[] = { L"broke", L"empty", L"counting", L"ok", L"fine", L"rich" };
+        const wchar_t* label = settings.isEnglish ? en[t] : zh[t];
+        Pt pt = { CanvasWidth * 0.5f, 100.0f };
+        spawnFloatingKeycap(label, pt, nowSeconds(), 30 + t);
+    }
+
+    /// DSH 状态联动 v2：state 0=思考 1=干活 2=完成 3=出错 -1=空闲
+    /// 文案走四级回退：detail（路径取文件名）→ tool 友好名 → 状态泛化句；sessions>1 进入并行档；sleep 为真则睡
+    void triggerDshStateV2(int state, const std::wstring& detail, const std::wstring& tool, int sessions, bool sleep, const CatSettings& settings) {
+        if (getenv("KC_STATE_LOG")) {
+            static FILE* lf2 = nullptr;
+            if (!lf2) lf2 = fopen("D:\\kaifa\\work\\kurocat-own\\dist\\state-v2.log", "a");
+            if (lf2) {
+                char du[96] = {0}, tu[96] = {0};
+                WideCharToMultiByte(CP_UTF8, 0, detail.c_str(), -1, du, 95, nullptr, nullptr);
+                WideCharToMultiByte(CP_UTF8, 0, tool.c_str(), -1, tu, 95, nullptr, nullptr);
+                fprintf(lf2, "%llu v2 state=%d ses=%d sleep=%d detail_len=%d tool=%s badges=%d\n",
+                        (unsigned long long)GetTickCount64(), state, sessions, sleep ? 1 : 0,
+                        (int)detail.size(), tu[0] ? tu : "-", settings.showKeyBadges ? 1 : 0);
+                fflush(lf2);
+            }
+        }
+        if (sleep) {
+            if (sleepiness < 0.96f) sleepiness = 0.96f;
+            pupilScale.target = 0.80f;
+            earTwitch.velocity -= 0.4f;
+            return;
+        }
+        if (state < 0 && sessions <= 0) {
+            pupilScale.target = 1.0f;
+            return;
+        }
+        sleepiness = 0.0f;
+        switch (state) {
+            case 0: pupilScale.target = 1.06f; headTilt.target = 0.10f; break;
+            case 1: pupilScale.target = 1.12f; bodySquash.velocity -= 0.9f; break;
+            case 2: pupilScale.target = 1.18f; earTwitch.velocity += 3.2f; break;
+            case 3: pupilScale.target = 0.92f; earTwitch.velocity -= 3.0f; break;
+            default: pupilScale.target = 1.0f; break;
+        }
+        // 并行档：多会话并行时耳朵/尾巴更活跃（借鉴 clawd-on-desk jugglingTiers）
+        if (sessions > 1) {
+            float boost = (float)((sessions > 4 ? 4 : sessions) - 1);
+            earTwitch.velocity += 0.9f * boost;
+            tailCurl.velocity += 0.5f * boost;
+            pupilScale.target += 0.02f * boost;
+        }
+        if (!settings.showKeyBadges) return;
+        std::wstring text = bubbleCompose(state, detail, tool, settings.isEnglish);
+        if (text.empty()) return;
+        if (sessions > 1) text = std::to_wstring(sessions) + L"× " + text;
+        Pt pt = { CanvasWidth * 0.5f, 92.0f };
+        spawnBubble(text, state == 3 ? 3 : 2, state, pt);   // style 2=状态样式，出错走警报样式
     }
 
     /// 滚轮：在鼠标位置弹一颗方向键帽
@@ -1214,6 +1316,12 @@ public:
             if (b.age >= b.lifetime) floatingKeycaps.erase(floatingKeycaps.begin() + i);
         }
 
+        // 9.b 对话气泡：原地停留，只推进时间，不做漂移（要读完一句话）
+        for (int i = (int)bubbles.size() - 1; i >= 0; --i) {
+            if (bubbles[i].age >= bubbles[i].lifetime) bubbles.erase(bubbles.begin() + i);
+            else bubbles[i].age += dt;
+        }
+
         // 10. Sparkles / Sleep Z
         for (int i = (int)sparkles.size() - 1; i >= 0; --i) {
             auto& sp = sparkles[i];
@@ -1250,6 +1358,94 @@ private:
         static thread_local std::mt19937 rng{ std::random_device{}() };
         std::uniform_real_distribution<float> dist(a, b);
         return dist(rng);
+    }
+
+    // MARK: - 气泡文案四级回退（借 dsh-pet 的思路：命令走命令名、路径留文件名、无匹配退回泛化）
+
+    /// 路径只留文件名：C:\a\b\report.md → report.md
+    static std::wstring bubbleBasename(const std::wstring& s) {
+        size_t slash = s.find_last_of(L"\\/");
+        return (slash == std::wstring::npos) ? s : s.substr(slash + 1);
+    }
+
+    /// 截到 n 个字符，超出补省略号
+    static std::wstring bubbleClip(const std::wstring& s, size_t n) {
+        if (s.size() <= n) return s;
+        std::wstring w = s.substr(0, n - 1);
+        w += L"…";
+        return w;
+    }
+
+    /// 工具名 → 人话；英文模式直接给原工具名（更准），中文模式查表未命中则回退原名
+    static std::wstring bubbleToolLabel(const std::wstring& tool, bool en) {
+        if (tool.empty()) return std::wstring();
+        if (en) return bubbleClip(tool, 24);
+        static const wchar_t* keys[] = { L"read", L"edit", L"write", L"bash", L"shell", L"grep", L"glob",
+                                         L"ls", L"webfetch", L"fetch", L"websearch", L"search", L"task",
+                                         L"todo", L"test", L"build", L"git", L"mcp", L"skill" };
+        static const wchar_t* vals[] = { L"读文件", L"改代码", L"写文件", L"跑命令", L"跑命令", L"搜代码", L"找文件",
+                                         L"看目录", L"取网页", L"取网页", L"查资料", L"查资料", L"派任务",
+                                         L"记待办", L"跑测试", L"编译中", L"提交", L"调工具", L"用技能" };
+        std::wstring low = tool;
+        for (size_t i = 0; i < low.size(); ++i)
+            if (low[i] >= L'A' && low[i] <= L'Z') low[i] = (wchar_t)(low[i] - L'A' + L'a');
+        for (int i = 0; i < 19; ++i)
+            if (low.rfind(keys[i], 0) == 0) return vals[i];
+        return bubbleClip(tool, 24);
+    }
+
+    /// 状态泛化句（最后一级兜底）
+    static std::wstring bubbleStateText(int state, bool en) {
+        static const wchar_t* zh[] = { L"思考中…", L"干活中…", L"完成!", L"出错了", L"发呆中…" };
+        static const wchar_t* enx[] = { L"thinking", L"working", L"done", L"error", L"idle" };
+        int i = (state >= 0 && state <= 3) ? state : 4;
+        return en ? enx[i] : zh[i];
+    }
+
+    /// 四级回退：detail（含路径取文件名）→ tool 友好名 → 状态泛化句
+    static std::wstring bubbleCompose(int state, const std::wstring& detail, const std::wstring& tool, bool en) {
+        std::wstring d = detail;
+        if (!d.empty()) {
+            // 只有「整条就是一个路径」才削成文件名；带说明的长句保留原样，否则会把"在哪儿做"削没了
+            bool hasSlash = (d.find(L"\\") != std::wstring::npos || d.find(L"/") != std::wstring::npos);
+            bool hasSpace = (d.find(L' ') != std::wstring::npos);
+            if (hasSlash && !hasSpace) d = bubbleBasename(d);
+            if (!d.empty()) return bubbleClip(d, 60);   // 气泡自身会断行，这里只防超长
+        }
+        std::wstring t = bubbleToolLabel(tool, en);
+        if (!t.empty()) return t;
+        return bubbleStateText(state, en);
+    }
+
+    /// 弹一条对话气泡。停留时长按字数估（dsh-pet: delayMs=max(0,durationMs)，尾巴 1500ms，上限 9000ms）
+    /// style: 0=陈述 1=碎碎念 2=状态 3=警报
+    void spawnBubble(const std::wstring& text, int style, int stateKind, Pt anchor) {
+        if (text.empty()) return;
+        // 去重：同文本仍在早期（<1.2s）不重复弹，避免状态抖动刷屏
+        for (size_t i = 0; i < bubbles.size(); ++i)
+            if (bubbles[i].text == text && bubbles[i].age < 1.2f) return;
+        // 同锚点顶替：同位置旧气泡直接进淡出尾巴，防止叠字
+        for (size_t i = 0; i < bubbles.size(); ++i) {
+            if (fabsf(bubbles[i].anchor.y - anchor.y) < 8.0f) {
+                float tail = bubbles[i].lifetime * 0.80f;
+                if (bubbles[i].age < tail) bubbles[i].age = tail;
+            }
+        }
+        PetBubble nb;
+        nb.text       = text;
+        nb.anchor     = anchor;
+        nb.style      = style;
+        nb.stateKind  = stateKind;
+        nb.fontSize   = (style == 1) ? 11.8f : 13.5f;
+        nb.maxWidth   = (style == 1) ? 162.0f : 236.0f;
+        float holdMs  = 1500.0f + 130.0f * (float)text.size();
+        if (style == 1) holdMs *= 0.82f;   // 碎碎念更短，说完就散
+        if (style == 2) holdMs *= 0.90f;   // 状态气泡不赖着
+        if (holdMs > 9000.0f) holdMs = 9000.0f;
+        if (holdMs < 1600.0f) holdMs = 1600.0f;
+        nb.lifetime   = holdMs / 1000.0f;
+        bubbles.push_back(nb);
+        while (bubbles.size() > 3) bubbles.erase(bubbles.begin());
     }
 
     void spawnFloatingKeycap(const std::wstring& label, Pt pt, double now, int kind = 0) {

@@ -506,6 +506,9 @@ public:
             if (physics.deskBlend.value > 0.6f) drawFloatingKeycaps(g, physics);
         }
 
+        // 9.b 对话气泡（压在键帽之上，长句停留、自动断行；不跟工作台摊开门控，随时可见）
+        if (!physics.bubbles.empty()) drawPetBubbles(g, physics);
+
         // 10. Subtle Petting Sparkles & Sleep Z
         // 恶作剧：地面上淡出的黑色小爪印
         drawPawPrints(g, physics);
@@ -3213,6 +3216,186 @@ private:
 
             g.Restore(st);
         }
+    }
+
+    // MARK: - 对话气泡（dsh-pet 的 bubble-hold 语义原生重写：停留时长按字数、末段淡出、排队不叠字）
+
+    /// 单字符宽度估算：CJK/全角按 1em，ASCII 按 0.55em 左右（用于断行与卡片定宽）
+    static float bubbleCharW(wchar_t c, float fs) {
+        if (c >= 0x2E80) return fs * 1.02f;
+        if (c == L' ')   return fs * 0.30f;
+        if (c >= L'A' && c <= L'Z') return fs * 0.63f;
+        return fs * 0.52f;
+    }
+
+    /// 画所有对话气泡：圆角卡片 + 底部尖角 + 自动断行；淡入 0.22s、末段淡出、同锚点向上错开
+    static void drawPetBubbles(Gdiplus::Graphics& g, const CatPhysics& physics) {
+        using namespace Gdiplus;
+        if (physics.bubbles.empty()) return;
+
+        static FontFamily* ffB = nullptr;
+        if (!ffB) {
+            FontFamily probe(L"Microsoft YaHei UI");
+            ffB = new FontFamily(probe.IsAvailable() ? L"Microsoft YaHei UI" : L"Microsoft YaHei");
+        }
+
+        TextRenderingHint oldHint = g.GetTextRenderingHint();
+        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+
+        StringFormat sf;
+        sf.SetAlignment(StringAlignmentNear);
+        sf.SetLineAlignment(StringAlignmentCenter);
+        sf.SetFormatFlags(StringFormatFlagsNoWrap);
+
+        // 同锚点堆叠：(anchorY, 已占用高度)
+        std::vector<std::pair<float, float>> stack;
+
+        // 同一锚点区域只让最新一条带尖角，避免叠放时出现双尖角
+        const size_t nBub = physics.bubbles.size();
+        std::vector<bool> drawTail(nBub, true);
+        for (size_t i = 0; i < nBub; ++i) {
+            for (size_t j = i + 1; j < nBub; ++j) {
+                if (std::fabs(physics.bubbles[j].anchor.y - physics.bubbles[i].anchor.y) < 8.0f) {
+                    drawTail[i] = false;
+                    break;
+                }
+            }
+        }
+
+        for (size_t bubIdx = 0; bubIdx < nBub; ++bubIdx) {
+            const auto& b = physics.bubbles[bubIdx];
+            if (b.lifetime <= 0.001f || b.age >= b.lifetime) continue;
+
+            // 淡入 0.22s；末段淡出（占 22%，最短 0.40s / 最长 1.00s）
+            float aIn = std::min(1.0f, b.age / 0.22f);
+            float fadeSpan = std::max(0.40f, std::min(1.00f, b.lifetime * 0.22f));
+            float aOut = 1.0f;
+            if (b.age > b.lifetime - fadeSpan) aOut = std::max(0.0f, (b.lifetime - b.age) / fadeSpan);
+            float alpha = std::min(aIn, aOut);
+            BYTE a = (BYTE)(alpha * 255.0f);
+            if (a < 4) continue;
+
+            const float fs = b.fontSize;
+            const float lineH = fs * 1.62f;
+            const float padX = fs * 0.74f;
+            const float padY = fs * 0.50f;
+            const float radius = fs * 0.78f;
+
+            // 断行：最多 4 行，超出以省略号收尾
+            std::vector<std::wstring> lines;
+            std::wstring cur;
+            float curW = 0.0f;
+            bool overflow = false;
+            for (size_t i = 0; i < b.text.size(); ++i) {
+                wchar_t c = b.text[i];
+                float cw = bubbleCharW(c, fs);
+                if (curW + cw > b.maxWidth && !cur.empty()) {
+                    lines.push_back(cur);
+                    cur.clear();
+                    curW = 0.0f;
+                    if (lines.size() == 4) { overflow = true; break; }
+                }
+                cur.push_back(c);
+                curW += cw;
+            }
+            if (!overflow && !cur.empty()) lines.push_back(cur);
+            if (lines.empty()) continue;
+            if (overflow && lines.back().size() > 1) {
+                std::wstring& last = lines.back();
+                last.resize(last.size() - 1);
+                last += L"…";
+            }
+
+            float textW = 0.0f;
+            for (const auto& ln : lines) {
+                float wsum = 0.0f;
+                for (size_t i = 0; i < ln.size(); ++i) wsum += bubbleCharW(ln[i], fs);
+                if (wsum > textW) textW = wsum;
+            }
+            textW += 2.0f;
+
+            bool hasDot = (b.style >= 2) && b.stateKind >= 0;
+            float dotW = hasDot ? fs * 0.92f : 0.0f;
+            float bw = textW + padX * 2.0f + dotW;
+            float bh = lineH * (float)lines.size() + padY * 2.0f;
+
+            // 同锚点向上错开，避免多条气泡糊在一起
+            float stackOff = 0.0f;
+            for (size_t i = 0; i < stack.size(); ++i) {
+                if (std::fabs(stack[i].first - b.anchor.y) < 8.0f) {
+                    stackOff += stack[i].second + fs * 0.45f;
+                    stack[i].second += bh + fs * 0.45f;
+                }
+            }
+            bool stacked = stackOff > 0.0f;
+            if (!stacked) stack.push_back(std::make_pair(b.anchor.y, bh + fs * 0.45f));
+
+            float tailH = fs * 0.54f;
+            float cx = std::clamp(b.anchor.x, 10.0f + bw * 0.5f, CatPhysics::CanvasWidth - 10.0f - bw * 0.5f);
+            float bottom = b.anchor.y - tailH - stackOff;
+            float left = cx - bw * 0.5f;
+            float top = bottom - bh;
+            if (top < 4.0f) { top = 4.0f; }
+
+            // 配色
+            BYTE bgR = 255, bgG = 255, bgB = 255, txR = 43, txG = 43, txB = 43;
+            float bgA = 0.94f;
+            if (b.style == 1) { bgA = 0.87f; txR = 74; txG = 74; txB = 74; }
+            else if (b.style == 3) { bgR = 255; bgG = 247; bgB = 244; txR = 150; txG = 52; txB = 38; bgA = 0.96f; }
+            else if (b.style == 2) { bgR = 253; bgG = 253; bgB = 251; txR = 40; txG = 40; txB = 44; }
+
+            // 软投影两层
+            GraphicsPath shFar;
+            addRoundedRect(shFar, left - 0.8f, top + 3.4f, bw + 1.6f, bh, radius + 0.8f);
+            SolidBrush shFarBrush(Color((BYTE)(a * 0.14f), 0, 0, 0));
+            g.FillPath(&shFarBrush, &shFar);
+            GraphicsPath shNear;
+            addRoundedRect(shNear, left - 0.3f, top + 1.8f, bw + 0.6f, bh, radius);
+            SolidBrush shNearBrush(Color((BYTE)(a * 0.22f), 0, 0, 0));
+            g.FillPath(&shNearBrush, &shNear);
+
+            // 底部尖角（先画，随后卡片盖住根部，避免接缝）
+            SolidBrush tailBrush(Color((BYTE)(a * bgA), bgR, bgG, bgB));
+            if (drawTail[bubIdx]) {
+                GraphicsPath tail;
+                PointF tp[3] = {
+                    PointF(cx - fs * 0.52f, top + bh - 1.2f),
+                    PointF(cx + fs * 0.52f, top + bh - 1.2f),
+                    PointF(cx,                top + bh + tailH)
+                };
+                tail.AddPolygon(tp, 3);
+                g.FillPath(&tailBrush, &tail);
+            }
+
+            // 卡片主体
+            GraphicsPath card;
+            addRoundedRect(card, left, top, bw, bh, radius);
+            g.FillPath(&tailBrush, &card);
+            Pen cardPen(Color((BYTE)(a * 0.30f), 104, 98, 88), 1.2f);
+            g.DrawPath(&cardPen, &card);
+
+            // 左侧状态点
+            if (hasDot) {
+                BYTE dr = 74, dg = 144, db = 226;
+                if (b.stateKind == 1) { dr = 232; dg = 163; db = 61; }
+                else if (b.stateKind == 2) { dr = 70; dg = 169; db = 122; }
+                else if (b.stateKind == 3) { dr = 217; dg = 79; db = 61; }
+                SolidBrush dot(Color(a, dr, dg, db));
+                float r = fs * 0.24f;
+                g.FillEllipse(&dot, left + padX * 0.72f, top + bh * 0.5f - r, r * 2.0f, r * 2.0f);
+            }
+
+            // 文本
+            Font font(ffB, fs, (b.style == 1) ? FontStyleRegular : FontStyleRegular, UnitPixel);
+            SolidBrush txt(Color(a, txR, txG, txB));
+            for (size_t i = 0; i < lines.size(); ++i) {
+                // 留一点横向余量：估算字宽略小于真实排版，否则行尾字会被裁掉
+                RectF rc(left + padX + dotW, top + padY + lineH * (float)i, textW + fs * 0.6f, lineH);
+                g.DrawString(lines[i].c_str(), -1, &font, rc, &sf, &txt);
+            }
+        }
+
+        g.SetTextRenderingHint(oldHint);
     }
 
     // MARK: - Petting Sparkles & Sleep Z

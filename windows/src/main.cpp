@@ -147,6 +147,7 @@ constexpr UINT WM_REQUEST_QUIT = WM_APP + 5; // posted by a newer / elevated ins
 constexpr UINT_PTR TIMER_RENDER = 1;
 constexpr int HOTKEY_CLICKTHROUGH_ID = 101;
 UINT g_msgTaskbarCreated = 0;
+bool g_dshSleep = false;   // DSH 状态桥：外部要求睡觉
 
 enum MenuCmd : UINT {
     CMD_TOGGLE_VISIBLE = 1001,
@@ -803,13 +804,155 @@ DWORD WINAPI updateCheckThreadProc(LPVOID param) {
     return 0;
 }
 
-/// 读取本地 DSH 状态文件：%APPDATA%\Tama\state.json（或 exe 同目录 state.json）。
-/// 约定字段："state": "thinking" | "working" | "idle" | "done" | "error"
-/// 返回 0=思考 1=干活 2=完成 3=出错 -1=空闲/无文件；解析失败一律按 -1 处理（永不影响主流程）。
-int readDshState() {
-    static const wchar_t* files[2] = { nullptr, nullptr };
+/// ---- DSH 状态桥 v2 ----
+/// 读取本地状态文件：%APPDATA%\Tama\state.json（其次 exe 同目录 state.json）。
+/// v1 兼容：仅 "state" 一个键，thinking | working | done | error | idle，其余字段忽略。
+/// v2 可选扩展（全部可缺省，缺省即退回 v1 行为，永不崩溃）：
+///   "tool":    当前工具名（Bash / Edit / Read ...），触发时进气泡
+///   "detail":  具体动作短文本（命令名 / 文件名），优先于 tool 进气泡
+///   "sessions":[] 多会话并行，元素 {"name":"...","state":"thinking|working|..."}
+///   "todos":[]    待办，元素 {"text":"正文","due":"2026-11-30T18:00:00" 或 "18:00"}
+///   "sleep":   true/false 睡觉开关
+///   "balance": {"tier":0..5} 余额档位（5=金袋叮当 0=分文不剩）
+struct DshStatus {
+    int state = -1;                                     // 0=思考 1=干活 2=完成 3=出错 -1=空闲
+    std::wstring label;                                 // 气泡文案（detail 优先，其次 tool；都空=内置泛化文案）
+    std::wstring detail;                                // 具体动作短文本（命令名 / 文件路径），气泡一级文案
+    std::wstring tool;                                  // 工具名（Read/Edit/Bash…），气泡二级文案
+    int sessions = 0;                                   // 会话总数
+    int activeSessions = 0;                             // 非空闲会话数
+    bool sleep = false;                                 // 睡觉
+    int balanceTier = -1;                               // 余额档位，-1=未提供
+    std::wstring saying;                                // 碎碎念（LLM / 脚本写入的一句话）
+    std::vector<std::pair<std::wstring, long long>> todos;  // 正文 + 到期时间戳（0=无到期）
+};
+
+namespace dsh_json {
+
+inline std::wstring utf8ToW(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+// 取 "key": "value" 的字符串值；start 为搜索起点
+inline std::string str(const std::string& t, const char* key, size_t start = 0) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t k = t.find(pat, start);
+    if (k == std::string::npos) return std::string();
+    size_t colon = t.find(':', k + pat.size());
+    if (colon == std::string::npos) return std::string();
+    size_t q1 = t.find('"', colon);
+    if (q1 == std::string::npos) return std::string();
+    for (size_t i = colon + 1; i < q1; ++i) {
+        if (!isspace((unsigned char)t[i])) return std::string();   // 值不是字符串
+    }
+    std::string out;
+    size_t i = q1 + 1;
+    while (i < t.size() && t[i] != '"') {
+        if (t[i] == '\\' && i + 1 < t.size()) { out.push_back(t[i + 1]); i += 2; continue; }
+        out.push_back(t[i]); ++i;
+    }
+    return out;
+}
+
+inline bool boolean(const std::string& t, const char* key, bool def) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t k = t.find(pat);
+    if (k == std::string::npos) return def;
+    size_t colon = t.find(':', k + pat.size());
+    if (colon == std::string::npos) return def;
+    size_t i = colon + 1;
+    while (i < t.size() && isspace((unsigned char)t[i])) ++i;
+    return t.compare(i, 4, "true") == 0;
+}
+
+inline int integer(const std::string& t, const char* key, int def, size_t start = 0) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t k = t.find(pat, start);
+    if (k == std::string::npos) return def;
+    size_t colon = t.find(':', k + pat.size());
+    if (colon == std::string::npos) return def;
+    size_t i = colon + 1;
+    while (i < t.size() && isspace((unsigned char)t[i])) ++i;
+    if (i >= t.size()) return def;
+    char* end = nullptr;
+    long v = strtol(t.c_str() + i, &end, 10);
+    if (end == t.c_str() + i) return def;
+    return (int)v;
+}
+
+// 取 "key": [ {...}, {...} ] 里每个对象的原始片段
+inline std::vector<std::string> objects(const std::string& t, const char* key) {
+    std::vector<std::string> out;
+    std::string pat = std::string("\"") + key + "\"";
+    size_t k = t.find(pat);
+    if (k == std::string::npos) return out;
+    size_t lb = t.find('[', k);
+    if (lb == std::string::npos) return out;
+    size_t i = lb + 1;
+    while (i < t.size()) {
+        while (i < t.size() && t[i] != '{' && t[i] != ']') ++i;
+        if (i >= t.size() || t[i] == ']') break;
+        size_t s = i;
+        int depth = 0;
+        for (; i < t.size(); ++i) {
+            if (t[i] == '{') ++depth;
+            else if (t[i] == '}') { --depth; if (depth == 0) { ++i; break; } }
+        }
+        out.push_back(t.substr(s, i - s));
+        if (out.size() >= 64) break;
+    }
+    return out;
+}
+
+// "2026-11-30T18:00:00" / "2026-11-30 18:00" / "18:00" → 本地时间戳，失败返回 0
+inline long long dueTime(const std::string& due) {
+    if (due.empty()) return 0;
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    if (sscanf(due.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) >= 5 ||
+        sscanf(due.c_str(), "%d-%d-%d %d:%d:%d", &y, &mo, &d, &h, &mi, &se) >= 5) {
+        struct tm tmv;
+        memset(&tmv, 0, sizeof(tmv));
+        tmv.tm_year = y - 1900; tmv.tm_mon = mo - 1; tmv.tm_mday = d;
+        tmv.tm_hour = h; tmv.tm_min = mi; tmv.tm_sec = se; tmv.tm_isdst = -1;
+        time_t tt = mktime(&tmv);
+        return (tt == (time_t)-1) ? 0 : (long long)tt;
+    }
+    if (sscanf(due.c_str(), "%d:%d", &h, &mi) == 2) {
+        time_t now = time(nullptr);
+        struct tm lt;
+        localtime_s(&lt, &now);
+        lt.tm_hour = h; lt.tm_min = mi; lt.tm_sec = 0; lt.tm_isdst = -1;
+        time_t tt = mktime(&lt);
+        return (tt == (time_t)-1) ? 0 : (long long)tt;
+    }
+    return 0;
+}
+
+}  // namespace dsh_json
+
+/// 读状态文件并解析为 DshStatus；返回 false 表示没有可用的状态文件/无法解析 state
+// DSH 桥排障日志：设置 KC_STATE_LOG=1 时写入 dist/state-v2.log
+void dshLog(const char* fmt, ...) {
+    static FILE* f = nullptr;
+    if (!f) f = fopen("D:\\kaifa\\work\\kurocat-own\\dist\\state-v2.log", "a");
+    if (!f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fflush(f);
+}
+
+bool readDshStatus(DshStatus& out) {
     static std::wstring pathA, pathB;
-    if (!files[0]) {
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
         wchar_t appdata[MAX_PATH] = {0};
         if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH) > 0) pathA = std::wstring(appdata) + L"\\Tama\\state.json";
         wchar_t exe[MAX_PATH] = {0};
@@ -818,37 +961,92 @@ int readDshState() {
             size_t slash = p.find_last_of(L"\\");
             if (slash != std::wstring::npos) pathB = p.substr(0, slash) + L"\\state.json";
         }
-        files[0] = pathA.c_str();
-        files[1] = pathB.c_str();
     }
+    const std::wstring* cand[2] = { &pathA, &pathB };
     for (int i = 0; i < 2; ++i) {
-        const std::wstring& p = (i == 0) ? pathA : pathB;
+        const std::wstring& p = *cand[i];
         if (p.empty()) continue;
         HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) continue;
-        char buf[512] = {0};
+        char buf[8192] = {0};
         DWORD read = 0;
         ReadFile(h, buf, sizeof(buf) - 1, &read, nullptr);
         CloseHandle(h);
         std::string text(buf, read);
-        const std::string key = "\"state\"";
-        size_t k = text.find(key);
-        if (k == std::string::npos) return -1;
-        size_t colon = text.find(':', k);
-        if (colon == std::string::npos) return -1;
-        size_t q1 = text.find('"', colon);
-        if (q1 == std::string::npos) return -1;
-        size_t q2 = text.find('"', q1 + 1);
-        if (q2 == std::string::npos) return -1;
-        std::string v = text.substr(q1 + 1, q2 - q1 - 1);
-        if (v == "thinking") return 0;
-        if (v == "working") return 1;
-        if (v == "done") return 2;
-        if (v == "error") return 3;
-        return -1;   // idle / 未知
+
+        const std::string stateVal = dsh_json::str(text, "state");
+        if (stateVal.empty()) return false;   // 没有 state 键：按无状态处理
+
+        if (stateVal == "thinking") out.state = 0;
+        else if (stateVal == "working") out.state = 1;
+        else if (stateVal == "done") out.state = 2;
+        else if (stateVal == "error") out.state = 3;
+        else out.state = -1;                  // idle / 未知
+
+        // 气泡文案：detail 优先，其次 tool；都空则留空（用内置泛化文案）
+        std::string detail = dsh_json::str(text, "detail");
+        std::string tool = dsh_json::str(text, "tool");
+        if (!detail.empty()) {
+            std::wstring w = dsh_json::utf8ToW(detail);
+            if (w.size() > 64) { w.resize(63); w += L"…"; }
+            out.detail = w;
+        }
+        if (!tool.empty()) {
+            std::wstring w = dsh_json::utf8ToW(tool);
+            if (w.size() > 32) { w.resize(31); w += L"…"; }
+            out.tool = w;
+        }
+        std::string shown = detail.empty() ? tool : detail;
+        if (!shown.empty()) {
+            std::wstring w = dsh_json::utf8ToW(shown);
+            if (w.size() > 24) { w.resize(23); w += L"…"; }
+            out.label = w;
+        }
+
+        // 多会话并行
+        std::vector<std::string> ses = dsh_json::objects(text, "sessions");
+        out.sessions = (int)ses.size();
+        for (size_t i = 0; i < ses.size(); ++i) {
+            std::string ss = dsh_json::str(ses[i], "state");
+            if (!ss.empty() && ss != "idle" && ss != "sleeping" && ss != "done") ++out.activeSessions;
+            else if (ss == "done" && out.state == 1) ++out.activeSessions;
+        }
+
+        // 待办
+        std::vector<std::string> todos = dsh_json::objects(text, "todos");
+        for (size_t i = 0; i < todos.size(); ++i) {
+            std::string txt = dsh_json::str(todos[i], "text");
+            if (txt.empty()) continue;
+            std::wstring w = dsh_json::utf8ToW(txt);
+            if (w.size() > 20) { w.resize(19); w += L"…"; }
+            out.todos.push_back(std::make_pair(w, dsh_json::dueTime(dsh_json::str(todos[i], "due"))));
+        }
+
+        // 碎碎念：由外部（LLM / 脚本）写入，"saying" 变化时念一次
+        std::string sayUtf8 = dsh_json::str(text, "saying");
+        if (!sayUtf8.empty()) {
+            std::wstring w = dsh_json::utf8ToW(sayUtf8);
+            if (w.size() > 40) { w.resize(39); w += L"…"; }
+            out.saying = w;
+        }
+
+        out.sleep = dsh_json::boolean(text, "sleep", false);
+
+        size_t balPos = text.find("\"balance\"");
+        if (balPos != std::string::npos) {
+            out.balanceTier = dsh_json::integer(text, "tier", -1, balPos);
+        }
+        return true;
     }
-    return -1;
+    return false;
+}
+
+/// v1 兼容入口：只取状态码
+int readDshState() {
+    DshStatus st;
+    if (!readDshStatus(st)) return -1;
+    return st.state;
 }
 
 void startAsyncUpdateCheck(HWND notifyHwnd, bool manual, int delayMs = 0) {
@@ -2166,17 +2364,65 @@ void tickAndRender(AppState& app) {
         }
     }
 #endif
-    // ---- DSH 状态联动：每 150ms 读一次本地状态文件 ----
+    // ---- DSH 状态联动 v2：每 150ms 读一次本地状态文件（多会话并行 / 工具文案 / 待办 / 睡觉 / 余额档位）----
     {
         static double nextPoll = 0.0;
+        static double nextTodoPoll = 0.0;
         static int lastState = -2;
+        static int lastSessions = -1;
+        static std::wstring lastLabel;
+        static bool lastSleep = false;
+        static int lastBalanceTier = -2;
+        static std::wstring lastSaying;
+        static std::vector<std::wstring> firedTodos;
         double t = nowSeconds();
         if (t > nextPoll) {
             nextPoll = t + 0.15;
-            int st = readDshState();
-            if (st != lastState) {
-                lastState = st;
-                app.physics.triggerDshState(st, app.settings);
+            DshStatus st;
+            if (!readDshStatus(st)) st = DshStatus();
+
+            bool changed = (st.state != lastState) || (st.activeSessions != lastSessions) ||
+                           (st.label != lastLabel) || (st.sleep != lastSleep);
+            if (changed) {
+                lastState = st.state;
+                lastSessions = st.activeSessions;
+                lastLabel = st.label;
+                lastSleep = st.sleep;
+                app.physics.triggerDshStateV2(st.state, st.detail, st.tool, st.activeSessions, st.sleep, app.settings);
+            }
+            g_dshSleep = st.sleep;
+            if (st.sleep && app.physics.sleepiness < 0.96f) app.physics.sleepiness = 0.96f;
+
+            if (!st.saying.empty() && st.saying != lastSaying) {
+                lastSaying = st.saying;
+                if (getenv("KC_STATE_LOG")) dshLog("%llu say_len=%d\n", (unsigned long long)GetTickCount64(), (int)st.saying.size());
+                app.physics.triggerSay(st.saying);
+            }
+
+            if (st.balanceTier >= 0 && st.balanceTier != lastBalanceTier) {
+                lastBalanceTier = st.balanceTier;
+                if (getenv("KC_STATE_LOG")) dshLog("%llu balance tier=%d\n", (unsigned long long)GetTickCount64(), st.balanceTier);
+                app.physics.triggerBalanceTier(st.balanceTier, app.settings);
+            }
+
+            // 待办到期：每 0.5s 判一次，同一条只弹一次
+            if (t > nextTodoPoll) {
+                nextTodoPoll = t + 0.5;
+                long long nowT = (long long)time(nullptr);
+                for (size_t i = 0; i < st.todos.size(); ++i) {
+                    const std::wstring& txt = st.todos[i].first;
+                    long long due = st.todos[i].second;
+                    if (due <= 0 || nowT < due) continue;
+                    bool fired = false;
+                    for (size_t j = 0; j < firedTodos.size(); ++j) {
+                        if (firedTodos[j] == txt) { fired = true; break; }
+                    }
+                    if (fired) continue;
+                    if (firedTodos.size() > 32) firedTodos.erase(firedTodos.begin());
+                    firedTodos.push_back(txt);
+                    if (getenv("KC_STATE_LOG")) dshLog("%llu todo level=%d len=%d late=%lld\n", (unsigned long long)GetTickCount64(), (nowT - due >= 86400) ? 2 : 1, (int)txt.size(), (long long)(nowT - due));
+                    app.physics.triggerTodo(txt, (nowT - due >= 86400) ? 2 : 1);
+                }
             }
         }
     }
@@ -2402,6 +2648,8 @@ void tickAndRender(AppState& app) {
     }
 
     g_lastActivity = "physics.step";
+    // DSH 睡眠态：外部 state.json 声明 sleep=true 时每帧钉住 sleepiness，避免自然衰减醒来
+    if (g_dshSleep) app.physics.sleepiness = std::max(app.physics.sleepiness, 0.96f);
     app.physics.step(dt, wr, app.input, app.settings);
     if (!physicsLooksSane(app.physics)) {
         // A single non-finite value would otherwise make every later frame draw nothing (the cat

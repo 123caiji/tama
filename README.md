@@ -35,7 +35,8 @@
 | 🖱️ | **鼠标分色** | 左键蓝 / 右键红 / 中键琥珀 / 滚轮青绿 + 方向，全部在猫的鼠标道具上方弹出 |
 | 🐾 | **猫的反应** | 2.5D 球面转头、瞳孔跟鼠标、打字抖耳、摸头眯眼、闲置打瞌睡 |
 | 🚶 | **真实行走** | 行走复用悬吊造型，躯干保持满体量、头部 0.88 微缩下压，由步态相位驱动四肢跨步（见 [docs/WALK-PROPORTION.md](docs/WALK-PROPORTION.md)） |
-| 🤖 | **DSH 状态联动** | 读本地状态文件：思考 / 干活 / 完成 / 出错 → 猫的表情与气泡随之变化（见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)） |
+| 🤖 | **DSH 状态联动 v2** | 读本地状态文件：思考/干活/完成/出错 + 具体工具气泡 + 多会话并行 + 待办提醒 + 睡觉 + 余额六档 + 碎碎念（见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)） |
+| 🧠 | **AI 碎碎念（外部桥）** | 脚本读状态生成一句话写回 `saying`，桌宠开口；未配 Key 或断网自动降级本地模板（见 [docs/AI-BRIDGE.md](docs/AI-BRIDGE.md)） |
 | 🎨 | **数据驱动皮肤** | `.kurocat` 是 JSON（颜色 / 曲线分区 / 矢量花纹 / 体型），改数据就换猫；9 款内置 + 可导入 |
 | 🪟 | **透明置顶** | 逐像素透明分层窗口（`UpdateLayeredWindow`）+ 智能鼠标穿透 |
 | ⚡ | **轻量离线** | 757 KB 单文件、常驻 29–37 MB、零运行时依赖；**无任何出站请求**（实测 0 条 TCP/UDP 连接，见下节实测数据） |
@@ -96,10 +97,35 @@ Tama 每 150ms 读一次本地状态文件，不联网、不需要插件也能�
 
 ```json
 // %APPDATA%\\Tama\\state.json  （或 exe 同目录 state.json）
-{ "state": "thinking" }   // thinking | working | idle | done | error
+{ "state": "working", "tool": "Edit", "detail": "main.cpp" }
 ```
 
-写这个文件的一方可以是任何东西：DSH 插件、脚本、CI 任务。协议与示例见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)。
+v2 协议在 v1 之上**纯兼容**扩展，全部字段可选：
+
+| 字段 | 作用 |
+|---|---|
+| `state` | 思考 / 干活 / 完成 / 出错（老写法，行为不变） |
+| `tool` + `detail` | 气泡说具体在干什么，如 `Edit` + `main.cpp` |
+| `sessions[]` | 多会话并行，活跃 ≥2 时进入并行档并显示 `3×` |
+| `todos[]` | 待办到期提醒，临期与逾期≥1 天两种表现 |
+| `sleep` | 睡觉（侧躺闭眼，改回即醒） |
+| `balance.tier` | 余额六档：金袋叮当 → 分文不剩 |
+| `saying` | 碎碎念一句话（人设/记忆留在外部，Tama 只展示） |
+
+写这个文件的一方可以是任何东西：DSH 插件、脚本、CI 任务、LLM 碎碎念脚本。协议与 30+ 工具接入映射见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)，融合路线见 [docs/FUSION-ROADMAP.md](docs/FUSION-ROADMAP.md)，示例脚本 `tools/dsh-state-demo.py --demo` 可一键演示全部能力。
+
+## 🧠 AI 碎碎念（外部桥）
+
+Tama **本体不联网、不存 Key、不记对话**。AI 部分在外部脚本 `tools/tama-ai.py`：读 `state.json` 里的状态与"这一步在做什么"，组装现场信息调一次 OpenAI 兼容接口，生成一句不超过 36 字的话写回 `saying`，桌宠轮询到即开口。
+
+```bat
+python tools\tama-ai.py --status          :: 看 Key 与模型有没有读到
+python tools\tama-ai.py --say "通道测试"   :: 只验证脚本 -> 桌宠
+python tools\tama-ai.py --once            :: 生成一句（无 Key 自动降级本地模板）
+python tools\tama-ai.py --loop 120        :: 常驻，每 2 分钟一句
+```
+
+配置写 `%APPDATA%\Tama\ai.json`（`base_url` / `api_key` / `model` / `style`），或用环境变量 `TAMA_AI_BASE_URL` 等。外发内容仅限状态词、工具名、`detail` 文本、会话数与最近说过的话，不发文件内容与剪贴板。细节见 [docs/AI-BRIDGE.md](docs/AI-BRIDGE.md)。
 
 ## 🐾 后颈拖拽物理
 
@@ -148,7 +174,7 @@ tama/
 ├─ skins/            皮肤源文件
 ├─ dist/skins/       随包分发的皮肤
 ├─ docs/             格式、桥接、规划、变更、媒体
-├─ tools/            抓帧 / GIF 编码 / 性能采样 / 退出 / 皮肤校验（skincheck）
+├─ tools/            抓帧 / GIF 编码 / 性能采样 / 退出 / 皮肤校验（skincheck）/ AI 桥（tama-ai.py）
 ├─ build.cmd         一键编译
 └─ run.cmd           一键启动
 ```
@@ -173,4 +199,6 @@ tama/
 - [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md) —— 状态联动协议
 - [docs/REBRAND+LICENSE.md](docs/REBRAND+LICENSE.md) —— 品牌与合规说明
 - [docs/FEATURE-CATALOG.md](docs/FEATURE-CATALOG.md) —— DSH 桌宠生态功能全景调研
+- [docs/FUSION-ROADMAP.md](docs/FUSION-ROADMAP.md) —— 三仓融合路线（借鉴边界 / 已落地 / 后续阶段）
+- [docs/AI-BRIDGE.md](docs/AI-BRIDGE.md) —— AI 接入（外部桥脚本 / 配置 / 降级 / 隐私边界）
 - [CONTRIBUTING.md](CONTRIBUTING.md) —— 协作约定（C++17 / 零依赖 / 隐私红线）
