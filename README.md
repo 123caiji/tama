@@ -4,6 +4,13 @@
 > 单文件原生实现（1.3 MB / 零运行时依赖 / 完全离线）。
 
 <p align="center">
+  <sub>
+    本项目维护者：<a href="https://github.com/123caiji">@123caiji</a> ·
+    上游作者：<a href="https://github.com/chanke17">@chanke17</a>（<a href="https://github.com/chanke17/KuroCat">KuroCat</a>，MIT · © 2026 chanke17）
+  </sub>
+</p>
+
+<p align="center">
   <img src="docs/media/demo-keycaps.gif" width="360" alt="键帽气泡：键名 / 组合键 / 鼠标分色" />
   <img src="docs/media/demo-robin.gif" width="360" alt="知更鸟 · 夜航皮肤" />
   <img src="docs/media/demo-scruff.gif" width="360" alt="后颈拖拽：悬空摆动 + 尾巴滞后" />
@@ -26,6 +33,7 @@
 | ⌨️ | **键帽气泡** | 按键时从键盘上方弹出自绘键帽：圆角 + 软投影 + 顶部高光 + 按下回弹；**组合键合并成一颗宽键帽**（`Ctrl+Shift+A`） |
 | 🖱️ | **鼠标分色** | 左键蓝 / 右键红 / 中键琥珀 / 滚轮青绿 + 方向，全部在猫的鼠标道具上方弹出 |
 | 🐾 | **猫的反应** | 2.5D 球面转头、瞳孔跟鼠标、打字抖耳、摸头眯眼、闲置打瞌睡 |
+| 🚶 | **真实行走** | 行走复用悬吊造型，躯干保持满体量、头部 0.88 微缩下压，由步态相位驱动四肢跨步（见 [docs/WALK-PROPORTION.md](docs/WALK-PROPORTION.md)） |
 | 🤖 | **DSH 状态联动** | 读本地状态文件：思考 / 干活 / 完成 / 出错 → 猫的表情与气泡随之变化（见 [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md)） |
 | 🎨 | **数据驱动皮肤** | `.kurocat` 是 JSON（颜色 / 曲线分区 / 矢量花纹 / 体型），改数据就换猫；9 款内置 + 可导入 |
 | 🪟 | **透明置顶** | 逐像素透明分层窗口（`UpdateLayeredWindow`）+ 智能鼠标穿透 |
@@ -76,6 +84,24 @@ Tama 每 150ms 读一次本地状态文件，不联网、不需要插件也能�
 
 参数与实测见 [docs/SCRUFF-DRAG.md](docs/SCRUFF-DRAG.md)。
 
+## 🚶 行走姿态
+
+行走不再另起一套剪影，而是**完全复用被提起的悬吊造型**，只由步态相位驱动四肢跨步，因此与提猫时的观感连续一致。
+
+比例定稿（`windows/src/CatRenderer.hpp` · `drawNativeScruffDragCat()` 行走分支常量）：
+
+| 常量 | 值 | 作用 |
+|---|---|---|
+| `torsoK` | `1.00f` | 躯干保持满体量，不再收窄变瘦 |
+| `headK` | `0.88f` | 头部微缩 12%，头宽 / 躯干厚 1.06 → 0.94 |
+| `headDX` / `headDY` | `10.0f` / `8.0f` | 头部前移 + 下压贴身，消除头身脱节 |
+
+- 躯干与四肢根点经 `bY()` 统一映射，贝塞尔控制点同步，**腿落点不变**
+- 提猫 / 坐姿走 `walkMode=false`，不受影响
+- 回退：把 `headK / headDX / headDY` 改回 `1.0f / 0.0f / 0.0f`
+
+完整参数、量化对比与限制见 [docs/WALK-PROPORTION.md](docs/WALK-PROPORTION.md)。
+
 ## 🔄 更新检查（安全优先）
 
 右键 → 系统 → 检查更新：只查询版本号并提示，**不会下载或执行任何远端文件**。
@@ -104,15 +130,17 @@ tama/
 
 本项目的**猫形象、部分渲染与输入代码、4 款基础皮肤数据**来自下面两个 MIT 开源仓库，在此基础上由本项目自行演进：
 
-- [**chanke17/KuroCat**](https://github.com/chanke17/KuroCat)（v1.4.0）—— Win32 原生实现、2.5D 转头、Raw Input、皮肤格式
+- [**chanke17/KuroCat**](https://github.com/chanke17/KuroCat)（v1.4.0）—— 上游作者 **[@chanke17](https://github.com/chanke17)**：Win32 原生实现、2.5D 转头、Raw Input、皮肤格式
 - [**qianyiai/kurocat**](https://github.com/qianyiai/kurocat)（v5.1.0）—— 皮肤阵容与配色参考（布偶 / 三花 / 奶牛为按设定重写）
 
-其余功能、交互、视觉与后续演进由本项目负责。MIT 许可要求保留原始版权声明：见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
+其余功能、交互、视觉与后续演进由本项目 **[@123caiji](https://github.com/123caiji)** 负责。MIT 许可要求保留原始版权声明：见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)。
 
 ## 🗺️ 文档
 
 - **[docs/PLAN-2026Q4.md](docs/PLAN-2026Q4.md)** —— **产品规划（定位 / 5 个方向 / 12 周路线 / 验收线）**
 - [docs/CHANGELOG.md](docs/CHANGELOG.md) —— 变更与回滚 tag
+- [docs/WALK-PROPORTION.md](docs/WALK-PROPORTION.md) —— 行走比例定稿（参数表 / 量化对比 / 回退方式）
+- [docs/SCRUFF-DRAG.md](docs/SCRUFF-DRAG.md) —— 后颈拖拽物理与手感实测
 - [docs/PLAN-20261125.md](docs/PLAN-20261125.md)
 - [docs/UPSTREAM-DIFF.md](docs/UPSTREAM-DIFF.md) —— 上游 v1.4.0→v1.4.3 差异与移植评估 —— 功能与视觉规划（键帽气泡为主线）
 - [docs/DSH-STATE-BRIDGE.md](docs/DSH-STATE-BRIDGE.md) —— 状态联动协议
