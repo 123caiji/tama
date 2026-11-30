@@ -72,6 +72,21 @@ struct CatSettings {
     bool remindSitEnabled = true;     // 久坐提醒（无输入也算在座）
     int  remindSitMinutes = 60;
 
+    // ---- 气泡对话（设置面板可调）----
+    bool bubbleEnabled      = true;  // 气泡总开关
+    int  bubbleStyleMode    = 0;     // 0 卡片 1 极简（无底色）2 暗色
+    int  bubbleFontSizeMode = 1;     // 0 小 1 中 2 大
+    int  bubbleHoldMode     = 1;     // 0 短 1 标准 2 长
+    bool bubbleShowStatus   = true;  // 状态变化时弹气泡
+    bool bubbleShowDetail   = true;  // 状态气泡里显示工具 / 文件详情
+    bool bubbleShowKeys     = true;  // 按键 / 摸猫碎碎念气泡
+    // ---- 外部 AI 桥（设置面板可配；密钥落在 %APPDATA%\Tama\ai.json，不进注册表/仓库）----
+    bool aiBridgeEnabled    = false; // 随 Tama 启动自动运行 AI 桥
+    int  aiStylePreset      = 0;     // 0 简洁 1 毒舌 2 温柔 3 工作狂
+    // ---- 生活层（时间 / 天气 / 键盘输入量 → 饥饿 / 情绪 / 自发说话）----
+    bool lifeTalkEnabled     = true; // 允许它按环境自己找话说
+    bool weatherSenseEnabled = true; // 读取天气（联网失败时静默跳过）
+
     void loadFromRegistry() {
         HKEY hKey = nullptr;
         if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Tama", 0, KEY_READ, &hKey) != ERROR_SUCCESS) return;
@@ -121,6 +136,17 @@ struct CatSettings {
     soundEnabled       = readDword(L"SoundEnabled", 1) != 0;
     remindSitEnabled   = readDword(L"RemindSit", 1) != 0;
     remindSitMinutes   = std::clamp((int)readDword(L"RemindSitMin", 60), 5, 240);
+    bubbleEnabled      = readDword(L"BubbleEnabled", 1) != 0;
+    bubbleStyleMode    = std::clamp((int)readDword(L"BubbleStyle", 0), 0, 2);
+    bubbleFontSizeMode = std::clamp((int)readDword(L"BubbleFont", 1), 0, 2);
+    bubbleHoldMode     = std::clamp((int)readDword(L"BubbleHold", 1), 0, 2);
+    bubbleShowStatus   = readDword(L"BubbleStatus", 1) != 0;
+    bubbleShowDetail   = readDword(L"BubbleDetail", 1) != 0;
+    bubbleShowKeys     = readDword(L"BubbleKeys", 1) != 0;
+    aiBridgeEnabled    = readDword(L"AiBridge", 0) != 0;
+    aiStylePreset      = std::clamp((int)readDword(L"AiStyle", 0), 0, 3);
+    lifeTalkEnabled     = readDword(L"LifeTalk", 1) != 0;
+    weatherSenseEnabled = readDword(L"WeatherSense", 1) != 0;
     DWORD hasPos     = readDword(L"HasPos", 0);
         if (hasPos) {
             posX = (int)readDword(L"PosX", 0);
@@ -159,16 +185,29 @@ struct CatSettings {
             std::wstring id(customSkin.begin(), customSkin.end());
             RegSetValueExW(hKey, L"CustomSkin", 0, REG_SZ, (const BYTE*)id.c_str(), (DWORD)((id.size() + 1) * sizeof(wchar_t)));
         }
+        // 提醒 / 音效 / 气泡 / AI 开关与窗口位置无关：原先被误放进 HasPos 分支里，
+        // 首次运行（还没有保存过位置）时这些设置写不进去，这里移出来一并保存。
+        writeDword(L"RemindRest", remindRestEnabled ? 1 : 0);
+        writeDword(L"RemindRestMin", (DWORD)remindRestMinutes);
+        writeDword(L"RemindWater", remindWaterEnabled ? 1 : 0);
+        writeDword(L"RemindWaterMin", (DWORD)remindWaterMinutes);
+        writeDword(L"WanderEnabled", wanderEnabled ? 1 : 0);
+        writeDword(L"SoundEnabled", soundEnabled ? 1 : 0);
+        writeDword(L"RemindSit", remindSitEnabled ? 1 : 0);
+        writeDword(L"RemindSitMin", (DWORD)remindSitMinutes);
+        writeDword(L"BubbleEnabled", bubbleEnabled ? 1 : 0);
+        writeDword(L"BubbleStyle", (DWORD)bubbleStyleMode);
+        writeDword(L"BubbleFont", (DWORD)bubbleFontSizeMode);
+        writeDword(L"BubbleHold", (DWORD)bubbleHoldMode);
+        writeDword(L"BubbleStatus", bubbleShowStatus ? 1 : 0);
+        writeDword(L"BubbleDetail", bubbleShowDetail ? 1 : 0);
+        writeDword(L"BubbleKeys", bubbleShowKeys ? 1 : 0);
+        writeDword(L"AiBridge", aiBridgeEnabled ? 1 : 0);
+        writeDword(L"AiStyle", (DWORD)aiStylePreset);
+        writeDword(L"LifeTalk", lifeTalkEnabled ? 1 : 0);
+        writeDword(L"WeatherSense", weatherSenseEnabled ? 1 : 0);
         if (posX != -99999 && posY != -99999) {
-            writeDword(L"RemindRest", remindRestEnabled ? 1 : 0);
-    writeDword(L"RemindRestMin", (DWORD)remindRestMinutes);
-    writeDword(L"RemindWater", remindWaterEnabled ? 1 : 0);
-    writeDword(L"RemindWaterMin", (DWORD)remindWaterMinutes);
-    writeDword(L"WanderEnabled", wanderEnabled ? 1 : 0);
-    writeDword(L"SoundEnabled", soundEnabled ? 1 : 0);
-    writeDword(L"RemindSit", remindSitEnabled ? 1 : 0);
-    writeDword(L"RemindSitMin", (DWORD)remindSitMinutes);
-    writeDword(L"HasPos", 1);
+            writeDword(L"HasPos", 1);
             writeDword(L"PosX", (DWORD)posX);
             writeDword(L"PosY", (DWORD)posY);
         }
@@ -371,6 +410,27 @@ public:
     std::vector<FloatingKeycap> floatingKeycaps;
     std::vector<PetBubble>      bubbles;   // 对话气泡（最多同时 3 条，超出顶掉最旧）
     std::vector<PurrSparkle> sparkles;
+
+    /// 气泡运行时偏好：由 main 在启动时和设置面板改动后调用 applyBubbleSettings() 同步，
+    /// spawnBubble 内部按这里生效（CatPhysics 不保存整份 CatSettings，避免耦合）
+    struct BubblePrefs {
+        bool  enabled    = true;   // 总开关
+        bool  showStatus = true;   // 状态变化气泡
+        bool  showKeys   = true;   // 按键 / 摸猫碎碎念气泡
+        bool  showDetail = true;   // 状态气泡里带工具名 / 文件详情
+        float fontScale  = 1.0f;   // 字号系数 0.86 / 1.0 / 1.16
+        float holdScale  = 1.0f;   // 停留系数 0.70 / 1.0 / 1.35
+    } bubblePrefs;
+
+    void applyBubbleSettings(const CatSettings& s) {
+        bubblePrefs.enabled    = s.bubbleEnabled;
+        bubblePrefs.showStatus = s.bubbleShowStatus;
+        bubblePrefs.showKeys   = s.bubbleShowKeys;
+        bubblePrefs.showDetail = s.bubbleShowDetail;
+        bubblePrefs.fontScale  = (s.bubbleFontSizeMode == 0) ? 0.86f : (s.bubbleFontSizeMode == 2 ? 1.16f : 1.0f);
+        bubblePrefs.holdScale  = (s.bubbleHoldMode == 0) ? 0.70f : (s.bubbleHoldMode == 2 ? 1.35f : 1.0f);
+        if (!bubblePrefs.enabled) bubbles.clear();
+    }
 
     float time = 0.0f;
     float tailPhase = 0.0f;
@@ -592,7 +652,10 @@ public:
             pupilScale.target += 0.02f * boost;
         }
         if (!settings.showKeyBadges) return;
-        std::wstring text = bubbleCompose(state, detail, tool, settings.isEnglish);
+        // 设置面板关掉「显示工具/文件详情」时，只留状态内置文案
+        const std::wstring effDetail = bubblePrefs.showDetail ? detail : std::wstring();
+        const std::wstring effTool   = bubblePrefs.showDetail ? tool   : std::wstring();
+        std::wstring text = bubbleCompose(state, effDetail, effTool, settings.isEnglish);
         if (text.empty()) return;
         if (sessions > 1) text = std::to_wstring(sessions) + L"× " + text;
         Pt pt = { CanvasWidth * 0.5f, 92.0f };
@@ -1421,6 +1484,10 @@ private:
     /// style: 0=陈述 1=碎碎念 2=状态 3=警报
     void spawnBubble(const std::wstring& text, int style, int stateKind, Pt anchor) {
         if (text.empty()) return;
+        // 设置面板里的开关：总开关 / 状态气泡 / 按键碎碎念
+        if (!bubblePrefs.enabled) return;
+        if (style == 2 && !bubblePrefs.showStatus) return;
+        if (style == 1 && !bubblePrefs.showKeys) return;
         // 去重：同文本仍在早期（<1.2s）不重复弹，避免状态抖动刷屏
         for (size_t i = 0; i < bubbles.size(); ++i)
             if (bubbles[i].text == text && bubbles[i].age < 1.2f) return;
@@ -1436,13 +1503,16 @@ private:
         nb.anchor     = anchor;
         nb.style      = style;
         nb.stateKind  = stateKind;
-        nb.fontSize   = (style == 1) ? 11.8f : 13.5f;
-        nb.maxWidth   = (style == 1) ? 162.0f : 236.0f;
+        nb.fontSize   = ((style == 1) ? 11.8f : 13.5f) * bubblePrefs.fontScale;
+        nb.maxWidth   = ((style == 1) ? 162.0f : 236.0f) * bubblePrefs.fontScale;
         float holdMs  = 1500.0f + 130.0f * (float)text.size();
         if (style == 1) holdMs *= 0.82f;   // 碎碎念更短，说完就散
         if (style == 2) holdMs *= 0.90f;   // 状态气泡不赖着
         if (holdMs > 9000.0f) holdMs = 9000.0f;
         if (holdMs < 1600.0f) holdMs = 1600.0f;
+        holdMs *= bubblePrefs.holdScale;   // 设置面板「停留时长：短 / 标准 / 长」
+        if (holdMs > 30000.0f) holdMs = 30000.0f;
+        if (holdMs < 900.0f) holdMs = 900.0f;
         nb.lifetime   = holdMs / 1000.0f;
         bubbles.push_back(nb);
         while (bubbles.size() > 3) bubbles.erase(bubbles.begin());

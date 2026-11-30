@@ -507,7 +507,7 @@ public:
         }
 
         // 9.b 对话气泡（压在键帽之上，长句停留、自动断行；不跟工作台摊开门控，随时可见）
-        if (!physics.bubbles.empty()) drawPetBubbles(g, physics);
+        if (!physics.bubbles.empty()) drawPetBubbles(g, physics, settings);
 
         // 10. Subtle Petting Sparkles & Sleep Z
         // 恶作剧：地面上淡出的黑色小爪印
@@ -3229,9 +3229,13 @@ private:
     }
 
     /// 画所有对话气泡：圆角卡片 + 底部尖角 + 自动断行；淡入 0.22s、末段淡出、同锚点向上错开
-    static void drawPetBubbles(Gdiplus::Graphics& g, const CatPhysics& physics) {
+    static void drawPetBubbles(Gdiplus::Graphics& g, const CatPhysics& physics, const CatSettings& settings) {
         using namespace Gdiplus;
         if (physics.bubbles.empty()) return;
+        // 设置面板「气泡样式」：0 卡片 1 极简（只留字，无底色） 2 暗色
+        const int bubbleStyleMode = (settings.bubbleStyleMode < 0) ? 0 : (settings.bubbleStyleMode > 2 ? 2 : settings.bubbleStyleMode);
+        const bool bubbleMinimal = (bubbleStyleMode == 1);
+        const bool bubbleDark    = (bubbleStyleMode == 2);
 
         static FontFamily* ffB = nullptr;
         if (!ffB) {
@@ -3343,36 +3347,54 @@ private:
             if (b.style == 1) { bgA = 0.87f; txR = 74; txG = 74; txB = 74; }
             else if (b.style == 3) { bgR = 255; bgG = 247; bgB = 244; txR = 150; txG = 52; txB = 38; bgA = 0.96f; }
             else if (b.style == 2) { bgR = 253; bgG = 253; bgB = 251; txR = 40; txG = 40; txB = 44; }
-
-            // 软投影两层
-            GraphicsPath shFar;
-            addRoundedRect(shFar, left - 0.8f, top + 3.4f, bw + 1.6f, bh, radius + 0.8f);
-            SolidBrush shFarBrush(Color((BYTE)(a * 0.14f), 0, 0, 0));
-            g.FillPath(&shFarBrush, &shFar);
-            GraphicsPath shNear;
-            addRoundedRect(shNear, left - 0.3f, top + 1.8f, bw + 0.6f, bh, radius);
-            SolidBrush shNearBrush(Color((BYTE)(a * 0.22f), 0, 0, 0));
-            g.FillPath(&shNearBrush, &shNear);
-
-            // 底部尖角（先画，随后卡片盖住根部，避免接缝）
-            SolidBrush tailBrush(Color((BYTE)(a * bgA), bgR, bgG, bgB));
-            if (drawTail[bubIdx]) {
-                GraphicsPath tail;
-                PointF tp[3] = {
-                    PointF(cx - fs * 0.52f, top + bh - 1.2f),
-                    PointF(cx + fs * 0.52f, top + bh - 1.2f),
-                    PointF(cx,                top + bh + tailH)
-                };
-                tail.AddPolygon(tp, 3);
-                g.FillPath(&tailBrush, &tail);
+            if (bubbleDark) {
+                bgR = 32; bgG = 34; bgB = 40; bgA = 0.92f;
+                txR = 236; txG = 237; txB = 242;
+                if (b.style == 3) { txR = 255; txG = 182; txB = 168; }   // 警报色在暗底上提亮
+            }
+            if (bubbleMinimal) {   // 极简：不要底色，只留字
+                txR = 38; txG = 38; txB = 42;
+                if (b.style == 3) { txR = 176; txG = 52; txB = 38; }
             }
 
-            // 卡片主体
-            GraphicsPath card;
-            addRoundedRect(card, left, top, bw, bh, radius);
-            g.FillPath(&tailBrush, &card);
-            Pen cardPen(Color((BYTE)(a * 0.30f), 104, 98, 88), 1.2f);
-            g.DrawPath(&cardPen, &card);
+            SolidBrush tailBrush(Color((BYTE)(a * bgA), bgR, bgG, bgB));
+            if (!bubbleMinimal) {
+                // 软投影两层
+                GraphicsPath shFar;
+                addRoundedRect(shFar, left - 0.8f, top + 3.4f, bw + 1.6f, bh, radius + 0.8f);
+                SolidBrush shFarBrush(Color((BYTE)(a * (bubbleDark ? 0.26f : 0.14f)), 0, 0, 0));
+                g.FillPath(&shFarBrush, &shFar);
+                GraphicsPath shNear;
+                addRoundedRect(shNear, left - 0.3f, top + 1.8f, bw + 0.6f, bh, radius);
+                SolidBrush shNearBrush(Color((BYTE)(a * (bubbleDark ? 0.34f : 0.22f)), 0, 0, 0));
+                g.FillPath(&shNearBrush, &shNear);
+
+                // 底部尖角（先画，随后卡片盖住根部，避免接缝）
+                if (drawTail[bubIdx]) {
+                    GraphicsPath tail;
+                    PointF tp[3] = {
+                        PointF(cx - fs * 0.52f, top + bh - 1.2f),
+                        PointF(cx + fs * 0.52f, top + bh - 1.2f),
+                        PointF(cx,                top + bh + tailH)
+                    };
+                    tail.AddPolygon(tp, 3);
+                    g.FillPath(&tailBrush, &tail);
+                }
+
+                // 卡片主体
+                GraphicsPath card;
+                addRoundedRect(card, left, top, bw, bh, radius);
+                g.FillPath(&tailBrush, &card);
+                Pen cardPen(bubbleDark ? Color((BYTE)(a * 0.34f), 88, 94, 108)
+                                       : Color((BYTE)(a * 0.30f), 104, 98, 88), 1.2f);
+                g.DrawPath(&cardPen, &card);
+            } else {
+                // 极简样式：字直接压桌面，给一层很淡的白色光晕保证深色壁纸上也能看清
+                GraphicsPath halo;
+                addRoundedRect(halo, left + padX * 0.7f, top + padY * 0.8f, bw - padX * 1.4f, bh - padY * 1.6f, radius * 0.6f);
+                SolidBrush haloBrush(Color((BYTE)(a * 0.35f), 255, 255, 255));
+                g.FillPath(&haloBrush, &halo);
+            }
 
             // 左侧状态点
             if (hasDot) {

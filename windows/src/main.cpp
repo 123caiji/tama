@@ -30,6 +30,7 @@ using std::max;
 #include "KeyMap.hpp"
 #include "InputEngine.hpp"
 #include "CatPhysics.hpp"
+#include "CatLife.hpp"
 #include "CatRenderer.hpp"
 #include "Reminder.hpp"
 const char* g_lastActivity = "startup";   // 崩溃时记录最后阶段
@@ -219,12 +220,58 @@ enum MenuCmd : UINT {
     CMD_IMPORT_SKIN,
     CMD_OPEN_WORKSHOP,
     CMD_OPEN_SKINS_DIR,
+    // ---- 气泡对话 & AI 桥（设置面板）----
+    CMD_OPEN_SETTINGS_PANEL,
+    CMD_BUBBLE_TOGGLE,
+    CMD_BUBBLE_STYLE_0,
+    CMD_BUBBLE_STYLE_1,
+    CMD_BUBBLE_STYLE_2,
+    CMD_BUBBLE_FONT_S,
+    CMD_BUBBLE_FONT_M,
+    CMD_BUBBLE_FONT_L,
+    CMD_BUBBLE_HOLD_S,
+    CMD_BUBBLE_HOLD_N,
+    CMD_BUBBLE_HOLD_L,
+    CMD_BUBBLE_STATUS_TOGGLE,
+    CMD_BUBBLE_DETAIL_TOGGLE,
+    CMD_BUBBLE_KEYS_TOGGLE,
+    CMD_BUBBLE_TEST_SAY,
+    CMD_AI_BRIDGE_TOGGLE,
+    CMD_AI_ONCE,
+    CMD_AI_OPEN_CONFIG,
+    CMD_FEED_KIBBLE,        // 喂一袋猫粮
+    CMD_LIFE_STATUS,        // 查看它现在的状态
+    CMD_LIFE_TALK_TOGGLE,   // 自己找话说 开关
+    CMD_LIFE_WEATHER_TOGGLE,// 天气感知 开关
     CMD_SKIN_SELECT_BASE = 4000,  // + index into AppState::skins.skins
     CMD_SKIN_DELETE_BASE = 5000,
     CMD_SKIN_RANGE = 900
 };
 constexpr const wchar_t* DRESSING_ROOM_CLASS = L"TamaDressingRoomClass";
 constexpr int IDC_DRESSING_CHOOSE = 11;
+
+// ==================== 设置面板（气泡对话 / AI 桥）====================
+constexpr const wchar_t* SETTINGS_PANEL_CLASS = L"TamaSettingsPanelClass";
+enum : int {
+    IDC_SP_BUBBLE_ON = 301,   // 气泡总开关
+    IDC_SP_STYLE,             // 气泡样式 0 卡片 1 极简 2 暗色
+    IDC_SP_FONT,              // 字号 小 / 中 / 大
+    IDC_SP_HOLD,              // 停留 短 / 标准 / 长
+    IDC_SP_STATUS,            // 状态变化气泡
+    IDC_SP_DETAIL,            // 状态气泡里的工具 / 文件详情
+    IDC_SP_KEYS,              // 按键 / 摸猫碎碎念气泡
+    IDC_SP_TEST,              // 立即弹一条测试气泡
+    IDC_SP_AI_ON,             // 随 Tama 启动自动运行 AI 桥
+    IDC_SP_AI_URL,            // 接口地址
+    IDC_SP_AI_MODEL,          // 模型
+    IDC_SP_AI_KEY,            // API Key
+    IDC_SP_AI_STYLE,          // 人设风格预设
+    IDC_SP_AI_SAVE,           // 保存并应用
+    IDC_SP_AI_OPEN,           // 打开 ai.json
+    IDC_SP_AI_ONCE,           // 立即让 AI 说一句
+    IDC_SP_CLOSE,
+    IDC_SP_HINT               // status hint
+};
 
 struct AppState {
     HWND hwnd = nullptr;
@@ -235,8 +282,10 @@ struct AppState {
     CatSettings settings;
     InputEngine input;
     CatPhysics physics;
+    tama_life::Engine life;          // 生活层：时间 / 天气 / 击键 → 饥饿 / 情绪 / 自发说话
     SkinLibrary skins;
     HWND dressingRoom = nullptr;    // 「换装间」 import window (nullptr when closed)
+    HWND settingsPanel = nullptr;   // 「设置面板」气泡 / AI 配置窗口 (nullptr when closed)
     tama_remind::Engine remind;      // 提醒引擎（第 1 层：纯本地定时）
     // ---- 漫步 / 环境感知（v0.10）----
     // ---- 重力落地（v0.11）----
@@ -1738,6 +1787,694 @@ LRESULT CALLBACK dressingRoomProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// ==================== 设置面板：气泡 / AI 桥 ====================
+static const wchar_t* spTrW(bool en, const wchar_t* zh, const wchar_t* eng) { return en ? eng : zh; }
+
+static std::string spUtf8FromWide(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+static std::wstring spWideFromUtf8(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static std::wstring spExeDir() {
+    wchar_t buf[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n == 0) return L".";
+    std::wstring p(buf, n);
+    size_t slash = p.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? std::wstring(L".") : p.substr(0, slash);
+}
+
+static std::wstring spAiConfigPath() {
+    wchar_t appdata[MAX_PATH] = {0};
+    if (GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH) == 0) return std::wstring();
+    std::wstring dir = std::wstring(appdata) + L"\\Tama";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\ai.json";
+}
+
+struct AiBridgeConfig {
+    std::wstring baseUrl = L"https://api.deepseek.com/v1";
+    std::wstring model   = L"deepseek-chat";
+    std::wstring apiKey;
+    std::wstring style   = L"\u7B80\u6D01";
+};
+
+static std::wstring spJsonEscape(const std::wstring& s) {
+    std::wstring out;
+    for (wchar_t c : s) {
+        if (c == L'"' || c == L'\\') { out.push_back(L'\\'); out.push_back(c); }
+        else if (c == L'\n') out += L"\\n";
+        else if (c == L'\r' || c == L'\t') continue;
+        else out.push_back(c);
+    }
+    return out;
+}
+
+static std::wstring spJsonField(const std::wstring& json, const wchar_t* key) {
+    std::wstring pat = std::wstring(L"\"") + key + L"\"";
+    size_t p = json.find(pat);
+    if (p == std::wstring::npos) return std::wstring();
+    p = json.find(L':', p + pat.size());
+    if (p == std::wstring::npos) return std::wstring();
+    p = json.find(L'"', p);
+    if (p == std::wstring::npos) return std::wstring();
+    std::wstring out;
+    for (size_t i = p + 1; i < json.size(); ++i) {
+        wchar_t c = json[i];
+        if (c == L'\\' && i + 1 < json.size()) {
+            wchar_t nx = json[++i];
+            out.push_back(nx == L'n' ? L'\n' : (nx == L't' ? L'\t' : nx));
+            continue;
+        }
+        if (c == L'"') break;
+        out.push_back(c);
+    }
+    return out;
+}
+
+static AiBridgeConfig readAiBridgeConfig() {
+    AiBridgeConfig cfg;
+    std::wstring path = spAiConfigPath();
+    if (path.empty()) return cfg;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return cfg;
+    std::string raw;
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(h, buf, sizeof(buf), &got, nullptr) && got > 0) raw.append(buf, got);
+    CloseHandle(h);
+    std::wstring json = spWideFromUtf8(raw);
+    std::wstring u = spJsonField(json, L"base_url");   if (!u.empty()) cfg.baseUrl = u;
+    std::wstring m = spJsonField(json, L"model");      if (!m.empty()) cfg.model   = m;
+    cfg.apiKey = spJsonField(json, L"api_key");
+    std::wstring st = spJsonField(json, L"style");     if (!st.empty()) cfg.style  = st;
+    return cfg;
+}
+
+static bool writeAiBridgeConfig(const AiBridgeConfig& cfg) {
+    std::wstring path = spAiConfigPath();
+    if (path.empty()) return false;
+    std::wstring json =
+        L"{\n"
+        L"  \"base_url\": \"" + spJsonEscape(cfg.baseUrl) + L"\",\n"
+        L"  \"model\": \""    + spJsonEscape(cfg.model)   + L"\",\n"
+        L"  \"api_key\": \""  + spJsonEscape(cfg.apiKey)  + L"\",\n"
+        L"  \"style\": \""    + spJsonEscape(cfg.style)   + L"\"\n"
+        L"}\n";
+    std::string u8 = spUtf8FromWide(json);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    BOOL ok = WriteFile(h, u8.data(), (DWORD)u8.size(), &wrote, nullptr);
+    CloseHandle(h);
+    return ok && wrote == u8.size();
+}
+
+static std::wstring findAiBridgeScript() {
+    std::wstring dir = spExeDir();
+    const std::wstring cands[3] = {
+        dir + L"\\tools\\tama-ai.py",
+        dir + L"\\..\\tools\\tama-ai.py",
+        dir + L"\\..\\..\\tools\\tama-ai.py"
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (GetFileAttributesW(cands[i].c_str()) != INVALID_FILE_ATTRIBUTES) return cands[i];
+    }
+    return std::wstring();
+}
+
+/// 启动 tools/tama-ai.py：once=true 只生成一句，false 进常驻轮询
+static bool launchAiBridge(bool once) {
+    std::wstring script = findAiBridgeScript();
+    if (script.empty()) {
+        MessageBoxW(nullptr,
+            L"\u6CA1\u627E\u5230 tools\\tama-ai.py\u3002\n\u8BF7\u786E\u8BA4 tama.exe \u65C1\u8FB9\u6709 tools \u6587\u4EF6\u5939\u3002",
+            L"AI \u6865", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return false;
+    }
+    std::wstring args = L"\"" + script + L"\" " + (once ? L"--once" : L"--loop 15");
+    const wchar_t* runners[2] = { L"pythonw.exe", L"python.exe" };
+    for (int i = 0; i < 2; ++i) {
+        std::wstring cmd = std::wstring(L"\"") + runners[i] + L"\" " + args;
+        std::wstring mutableCmd = cmd;
+        STARTUPINFOW si = {};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        if (CreateProcessW(nullptr, &mutableCmd[0], nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return true;
+        }
+    }
+    MessageBoxW(nullptr,
+        L"\u542F\u52A8 Python \u5931\u8D25\u3002\nAI \u6865\u9760 Python 3 \u8FD0\u884C\uFF0C\u8BF7\u786E\u8BA4 pythonw \u5DF2\u5728 PATH \u91CC\u3002",
+        L"AI \u6865", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+    return false;
+}
+
+static LRESULT CALLBACK settingsPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+/// 从控件回写到 settings 并立即生效（气泡改动立刻可见）
+static void spApplyBubble(HWND hwnd, AppState& app) {
+    CatSettings& s = app.settings;
+    s.bubbleEnabled    = IsDlgButtonChecked(hwnd, IDC_SP_BUBBLE_ON) == BST_CHECKED;
+    s.bubbleShowStatus = IsDlgButtonChecked(hwnd, IDC_SP_STATUS) == BST_CHECKED;
+    s.bubbleShowDetail = IsDlgButtonChecked(hwnd, IDC_SP_DETAIL) == BST_CHECKED;
+    s.bubbleShowKeys   = IsDlgButtonChecked(hwnd, IDC_SP_KEYS) == BST_CHECKED;
+    LRESULT st = SendDlgItemMessageW(hwnd, IDC_SP_STYLE, CB_GETCURSEL, 0, 0);
+    if (st != CB_ERR) s.bubbleStyleMode = (int)st;
+    LRESULT fo = SendDlgItemMessageW(hwnd, IDC_SP_FONT, CB_GETCURSEL, 0, 0);
+    if (fo != CB_ERR) s.bubbleFontSizeMode = (int)fo;
+    LRESULT ho = SendDlgItemMessageW(hwnd, IDC_SP_HOLD, CB_GETCURSEL, 0, 0);
+    if (ho != CB_ERR) s.bubbleHoldMode = (int)ho;
+    s.saveToRegistry();
+    app.physics.applyBubbleSettings(s);
+}
+
+// ==================== \u8BBE\u7F6E\u9762\u677F\u89C6\u89C9\u5C42 ====================
+struct SpSkin {
+    HFONT  fontBody  = nullptr;
+    HFONT  fontTitle = nullptr;
+    HFONT  fontBig   = nullptr;
+    HFONT  fontSmall = nullptr;
+    HBRUSH brBg      = nullptr;
+    HBRUSH brCard    = nullptr;
+    HBRUSH brFill    = nullptr;
+    float  scale     = 1.0f;
+};
+
+static SpSkin* spSkin(HWND h) { return (SpSkin*)(LONG_PTR)GetWindowLongPtrW(h, GWLP_USERDATA); }
+
+static const COLORREF SP_BG     = RGB(245, 246, 248);
+static const COLORREF SP_CARD   = RGB(255, 255, 255);
+static const COLORREF SP_LINE   = RGB(231, 233, 239);
+static const COLORREF SP_TEXT   = RGB(31, 36, 48);
+static const COLORREF SP_LABEL  = RGB(62, 69, 86);
+static const COLORREF SP_SUB    = RGB(139, 146, 163);
+static const COLORREF SP_ACCENT = RGB(47, 107, 255);
+static const COLORREF SP_ACC_DN = RGB(28, 74, 198);
+static const COLORREF SP_FILL   = RGB(244, 245, 248);
+static const COLORREF SP_FIELD  = RGB(225, 229, 236);
+static const COLORREF SP_BTN_BD = RGB(214, 219, 228);
+static const COLORREF SP_OK     = RGB(46, 158, 91);
+static const COLORREF SP_VIOLET = RGB(124, 92, 255);
+
+static void spRoundFill(HDC dc, RECT r, int rad, COLORREF fill, COLORREF border) {
+    if (rad < 1) rad = 1;
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN   p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b);
+    HGDIOBJ op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad * 2, rad * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+
+static void spDText(HDC dc, const wchar_t* t, RECT r, HFONT f, COLORREF c, UINT fmt) {
+    if (!f || !t) return;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, c);
+    HGDIOBJ o = SelectObject(dc, f);
+    DrawTextW(dc, t, -1, &r, fmt | DT_NOPREFIX);
+    SelectObject(dc, o);
+}
+
+static void spHLine(HDC dc, int x1, int x2, int y, COLORREF c) {
+    HPEN p = CreatePen(PS_SOLID, 1, c);
+    HGDIOBJ o = SelectObject(dc, p);
+    MoveToEx(dc, x1, y, nullptr);
+    LineTo(dc, x2 + 1, y);
+    SelectObject(dc, o);
+    DeleteObject(p);
+}
+
+static void showSettingsPanel(AppState& app) {
+    if (app.settingsPanel) {
+        ShowWindow(app.settingsPanel, SW_SHOWNORMAL);
+        SetForegroundWindow(app.settingsPanel);
+        return;
+    }
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc = {};
+        wc.cbSize        = sizeof(wc);
+        wc.style         = CS_DROPSHADOW;
+        wc.lpfnWndProc   = settingsPanelProc;
+        wc.hInstance     = inst;
+        wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = nullptr;
+        wc.lpszClassName = SETTINGS_PANEL_CLASS;
+        registered = RegisterClassExW(&wc) != 0;
+    }
+    HDC screen = GetDC(nullptr);
+    float k = GetDeviceCaps(screen, LOGPIXELSY) / 96.0f;
+    ReleaseDC(nullptr, screen);
+    RECT desired = {0, 0, (LONG)(660.0f * k), (LONG)(810.0f * k)};
+    AdjustWindowRectEx(&desired, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, FALSE,
+                       WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    int w = desired.right - desired.left;
+    int h = desired.bottom - desired.top;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+    int y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    HWND win = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, SETTINGS_PANEL_CLASS,
+                               app.settings.isEnglish ? L"Tama Settings" : L"Tama \u8BBE\u7F6E",
+                               WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                               x, y, w, h, nullptr, nullptr, inst, &app);
+    if (!win) return;
+    app.settingsPanel = win;
+    ShowWindow(win, SW_SHOWNORMAL);
+    UpdateWindow(win);
+}
+
+static LRESULT CALLBACK settingsPanelProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    AppState* app = g_app;
+    switch (msg) {
+        case WM_CREATE: {
+            AppState* st = (AppState*)((CREATESTRUCTW*)lParam)->lpCreateParams;
+            if (!st) return -1;
+            const bool en = st->settings.isEnglish;
+            HDC screen = GetDC(nullptr);
+            float k = GetDeviceCaps(screen, LOGPIXELSY) / 96.0f;
+            ReleaseDC(nullptr, screen);
+
+            SpSkin* sk = new SpSkin();
+            sk->scale     = k;
+            sk->fontBody  = CreateFontW(-(int)(13 * k), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            sk->fontTitle = CreateFontW(-(int)(14 * k), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            sk->fontBig   = CreateFontW(-(int)(21 * k), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            sk->fontSmall = CreateFontW(-(int)(12 * k), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
+            sk->brBg   = CreateSolidBrush(SP_BG);
+            sk->brCard = CreateSolidBrush(SP_CARD);
+            sk->brFill = CreateSolidBrush(SP_FILL);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)sk);
+
+            auto S = [k](int v) { return (int)(v * k); };
+            auto label = [&](const wchar_t* txt, int x, int y, int w, int h) {
+                HWND c = CreateWindowExW(0, L"STATIC", txt, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                         S(x), S(y), S(w), S(h), hwnd, nullptr, nullptr, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)sk->fontBody, TRUE);
+                return c;
+            };
+            auto check = [&](const wchar_t* txt, int id, int x, int y, int w) {
+                HWND c = CreateWindowExW(0, L"BUTTON", txt,
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
+                                         S(x), S(y), S(w), S(26), hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)sk->fontBody, TRUE);
+                return c;
+            };
+            auto btn = [&](const wchar_t* txt, int id, int x, int y, int w, int h) {
+                HWND c = CreateWindowExW(0, L"BUTTON", txt,
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                         S(x), S(y), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)sk->fontBody, TRUE);
+                return c;
+            };
+            auto combo = [&](int id, int x, int y, int w) {
+                HWND c = CreateWindowExW(0, L"COMBOBOX", L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
+                                         S(x), S(y), S(w), S(240), hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)sk->fontBody, TRUE);
+                return c;
+            };
+            auto edit = [&](int id, int x, int y, int w, int h, bool password) {
+                HWND c = CreateWindowExW(0, L"EDIT", L"",
+                                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL |
+                                             (password ? ES_PASSWORD : 0),
+                                         S(x), S(y), S(w), S(h), hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
+                SendMessageW(c, WM_SETFONT, (WPARAM)sk->fontBody, TRUE);
+                SendMessageW(c, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
+                             MAKELPARAM(S(10), S(10)));
+                return c;
+            };
+
+            // ---- \u6C14\u6CE1\u7EC4 ----
+            check(spTrW(en, L"\u542F\u7528\u6C14\u6CE1", L"Enable bubbles"), IDC_SP_BUBBLE_ON, 44, 132, 360);
+
+            label(spTrW(en, L"\u6837\u5F0F", L"Style"), 44, 190, 120, 22);
+            HWND cbStyle = combo(IDC_SP_STYLE, 390, 186, 226);
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u5361\u7247\uFF08\u9ED8\u8BA4\uFF09", L"Card (default)"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u6781\u7B80\uFF08\u65E0\u5E95\u8272\uFF09", L"Minimal (no fill)"));
+            SendMessageW(cbStyle, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u6697\u8272", L"Dark"));
+            SendMessageW(cbStyle, CB_SETCURSEL, (WPARAM)st->settings.bubbleStyleMode, 0);
+
+            label(spTrW(en, L"\u5B57\u53F7", L"Font size"), 44, 224, 120, 22);
+            HWND cbFont = combo(IDC_SP_FONT, 390, 220, 226);
+            SendMessageW(cbFont, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u5C0F", L"Small"));
+            SendMessageW(cbFont, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u4E2D\uFF08\u9ED8\u8BA4\uFF09", L"Medium (default)"));
+            SendMessageW(cbFont, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u5927", L"Large"));
+            SendMessageW(cbFont, CB_SETCURSEL, (WPARAM)st->settings.bubbleFontSizeMode, 0);
+
+            label(spTrW(en, L"\u505C\u7559\u65F6\u957F", L"Hold time"), 44, 258, 120, 22);
+            HWND cbHold = combo(IDC_SP_HOLD, 390, 254, 226);
+            SendMessageW(cbHold, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u77ED", L"Short"));
+            SendMessageW(cbHold, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u6807\u51C6\uFF08\u9ED8\u8BA4\uFF09", L"Normal (default)"));
+            SendMessageW(cbHold, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u957F", L"Long"));
+            SendMessageW(cbHold, CB_SETCURSEL, (WPARAM)st->settings.bubbleHoldMode, 0);
+
+            check(spTrW(en, L"\u72B6\u6001\u53D8\u5316\u65F6\u5F39\u6C14\u6CE1", L"Bubble on state change"), IDC_SP_STATUS, 44, 302, 460);
+            check(spTrW(en, L"\u6C14\u6CE1\u91CC\u5E26\u5DE5\u5177 / \u6587\u4EF6\u540D", L"Show tool / file names in bubble"),
+                  IDC_SP_DETAIL, 64, 332, 460);
+            check(spTrW(en, L"\u6309\u952E / \u6478\u732B\u788E\u788E\u5FF5", L"Key & petting chatter"), IDC_SP_KEYS, 44, 362, 460);
+            btn(spTrW(en, L"\u9884\u89C8\u6C14\u6CE1", L"Preview bubble"), IDC_SP_TEST, 462, 386, 158, 32);
+
+            if (st->settings.bubbleEnabled)    CheckDlgButton(hwnd, IDC_SP_BUBBLE_ON, BST_CHECKED);
+            if (st->settings.bubbleShowStatus) CheckDlgButton(hwnd, IDC_SP_STATUS, BST_CHECKED);
+            if (st->settings.bubbleShowDetail) CheckDlgButton(hwnd, IDC_SP_DETAIL, BST_CHECKED);
+            if (st->settings.bubbleShowKeys)   CheckDlgButton(hwnd, IDC_SP_KEYS, BST_CHECKED);
+
+            // ---- AI \u6865\u7EC4 ----
+            check(spTrW(en, L"\u968F Tama \u542F\u52A8\u81EA\u52A8\u8FD0\u884C AI \u6865", L"Auto-run AI bridge with Tama"),
+                  IDC_SP_AI_ON, 44, 500, 460);
+            if (st->settings.aiBridgeEnabled) CheckDlgButton(hwnd, IDC_SP_AI_ON, BST_CHECKED);
+
+            AiBridgeConfig cfg = readAiBridgeConfig();
+            label(spTrW(en, L"\u63A5\u53E3\u5730\u5740", L"Base URL"), 44, 548, 100, 22);
+            edit(IDC_SP_AI_URL, 148, 546, 472, 28, false);
+            SetDlgItemTextW(hwnd, IDC_SP_AI_URL, cfg.baseUrl.c_str());
+
+            label(spTrW(en, L"\u6A21\u578B", L"Model"), 44, 588, 100, 22);
+            edit(IDC_SP_AI_MODEL, 148, 586, 472, 28, false);
+            SetDlgItemTextW(hwnd, IDC_SP_AI_MODEL, cfg.model.c_str());
+
+            label(L"API Key", 44, 628, 100, 22);
+            edit(IDC_SP_AI_KEY, 148, 626, 472, 28, true);
+            SetDlgItemTextW(hwnd, IDC_SP_AI_KEY, cfg.apiKey.c_str());
+
+            label(spTrW(en, L"\u4EBA\u8BBE", L"Persona"), 44, 668, 100, 22);
+            HWND cbAi = combo(IDC_SP_AI_STYLE, 148, 662, 226);
+            SendMessageW(cbAi, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u7B80\u6D01", L"Concise"));
+            SendMessageW(cbAi, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u6BD2\u820C", L"Snarky"));
+            SendMessageW(cbAi, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u6E29\u67D4", L"Gentle"));
+            SendMessageW(cbAi, CB_ADDSTRING, 0, (LPARAM)spTrW(en, L"\u5DE5\u4F5C\u72C2", L"Workaholic"));
+            {
+                int sel = 0;
+                if (cfg.style == L"\u6BD2\u820C") sel = 1;
+                else if (cfg.style == L"\u6E29\u67D4") sel = 2;
+                else if (cfg.style == L"\u5DE5\u4F5C\u72C2") sel = 3;
+                SendMessageW(cbAi, CB_SETCURSEL, (WPARAM)sel, 0);
+            }
+
+            btn(spTrW(en, L"\u6253\u5F00 ai.json", L"Open ai.json"), IDC_SP_AI_OPEN, 44, 700, 150, 32);
+            btn(spTrW(en, L"\u8BA9 AI \u73B0\u5728\u8BF4\u4E00\u53E5", L"Say it now"), IDC_SP_AI_ONCE, 204, 700, 190, 32);
+
+            // ---- \u5E95\u90E8\u64CD\u4F5C\u680F ----
+            HFONT hintFont = sk->fontSmall;
+            HWND hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                        S(20), S(778), S(340), S(22), hwnd,
+                                        (HMENU)(INT_PTR)IDC_SP_HINT, nullptr, nullptr);
+            SendMessageW(hint, WM_SETFONT, (WPARAM)hintFont, TRUE);
+            btn(spTrW(en, L"\u5173\u95ED", L"Close"), IDC_SP_CLOSE, 382, 772, 88, 34);
+            btn(spTrW(en, L"\u4FDD\u5B58\u5E76\u5E94\u7528", L"Save & apply"), IDC_SP_AI_SAVE, 478, 772, 158, 34);
+
+            (void)edit; (void)label; (void)check; (void)btn; (void)combo;
+            return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            SpSkin* sk = spSkin(hwnd);
+            if (sk) {
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                if (rc.right > 0 && rc.bottom > 0) {
+                    const bool en = g_app ? g_app->settings.isEnglish : false;
+                    HDC mem = CreateCompatibleDC(dc);
+                    HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+                    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+                    auto X = [sk](int v) { return (int)(v * sk->scale); };
+                    FillRect(mem, &rc, sk->brBg);
+
+                    RECT rTitle = {X(24), X(12), X(636), X(44)};
+                    spDText(mem, spTrW(en, L"\u6C14\u6CE1\u4E0E AI", L"Bubbles & AI"), rTitle, sk->fontBig,
+                            SP_TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    RECT rSub = {X(24), X(48), X(636), X(68)};
+                    spDText(mem, spTrW(en, L"\u8C03\u6574 Tama \u8BF4\u8BDD\u7684\u6837\u5B50\uFF0C\u6216\u8005\u628A\u6587\u6848\u4EA4\u7ED9 AI",
+                                       L"Tune how Tama talks, or hand the copy to AI"),
+                            rSub, sk->fontSmall, SP_SUB, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                    RECT c1  = {X(20), X(84), X(640), X(430)};
+                    RECT c1s = c1; OffsetRect(&c1s, 0, X(3));
+                    spRoundFill(mem, c1s, X(12), RGB(233, 235, 240), RGB(233, 235, 240));
+                    spRoundFill(mem, c1, X(12), SP_CARD, SP_LINE);
+
+                    RECT c2  = {X(20), X(446), X(640), X(748)};
+                    RECT c2s = c2; OffsetRect(&c2s, 0, X(3));
+                    spRoundFill(mem, c2s, X(12), RGB(233, 235, 240), RGB(233, 235, 240));
+                    spRoundFill(mem, c2, X(12), SP_CARD, SP_LINE);
+
+                    RECT a1 = {X(34), X(100), X(37), X(118)};
+                    spRoundFill(mem, a1, X(2), SP_ACCENT, SP_ACCENT);
+                    RECT t1 = {X(48), X(96), X(320), X(122)};
+                    spDText(mem, spTrW(en, L"\u6C14\u6CE1", L"Bubbles"), t1, sk->fontTitle, SP_TEXT,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    RECT d1 = {X(320), X(98), X(616), X(122)};
+                    spDText(mem, spTrW(en, L"\u5173\u6389\u540E Tama \u4E0D\u518D\u5F39\u51FA\u4EFB\u4F55\u6C14\u6CE1", L"Off means no bubbles at all"),
+                            d1, sk->fontSmall, SP_SUB, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                    spHLine(mem, X(44), X(616), X(294), SP_LINE);
+
+                    RECT note = {X(48), X(158), X(600), X(180)};
+                    spDText(mem, spTrW(en, L"\u6C14\u6CE1\u5728 Tama \u5934\u9876\u5F39\u51FA\uFF0C\u957F\u53E5\u4F1A\u81EA\u52A8\u6362\u884C",
+                                       L"Bubbles pop above Tama, long lines wrap automatically"),
+                            note, sk->fontSmall, SP_SUB, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                    RECT a2 = {X(34), X(462), X(37), X(480)};
+                    spRoundFill(mem, a2, X(2), SP_VIOLET, SP_VIOLET);
+                    RECT t2 = {X(48), X(458), X(320), X(484)};
+                    spDText(mem, spTrW(en, L"AI \u6865", L"AI bridge"), t2, sk->fontTitle, SP_TEXT,
+                            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    RECT d2 = {X(320), X(460), X(616), X(484)};
+                    spDText(mem, spTrW(en, L"\u53EF\u9009 \u00B7 \u9700\u8981 pythonw \u5728 PATH \u4E2D", L"Optional \u00B7 needs pythonw in PATH"),
+                            d2, sk->fontSmall, SP_SUB, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                    RECT note2 = {X(48), X(528), X(600), X(548)};
+                    spDText(mem, spTrW(en, L"\u586B\u597D\u63A5\u53E3\u540E\uFF0C\u6C14\u6CE1\u6587\u6848\u7531 AI \u751F\u6210\uFF1BKey \u53EA\u5B58\u5728\u672C\u673A ai.json",
+                                       L"Once configured, AI writes the bubble copy; the key stays in local ai.json"),
+                            note2, sk->fontSmall, SP_SUB, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+
+                    RECT f1 = {X(144), X(542), X(624), X(578)};
+                    spRoundFill(mem, f1, X(8), SP_FILL, SP_FIELD);
+                    RECT f2 = {X(144), X(582), X(624), X(618)};
+                    spRoundFill(mem, f2, X(8), SP_FILL, SP_FIELD);
+                    RECT f3 = {X(144), X(622), X(624), X(658)};
+                    spRoundFill(mem, f3, X(8), SP_FILL, SP_FIELD);
+
+                    spHLine(mem, X(20), X(640), X(758), SP_LINE);
+
+                    BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+                    SelectObject(mem, oldBmp);
+                    DeleteObject(bmp);
+                    DeleteDC(mem);
+                }
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            SpSkin* sk = spSkin(hwnd);
+            if (!sk) break;
+            HDC dc = (HDC)wParam;
+            HWND ctl = (HWND)lParam;
+            if (GetDlgCtrlID(ctl) == IDC_SP_HINT) {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, SP_OK);
+                return (LRESULT)sk->brBg;
+            }
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, SP_LABEL);
+            return (LRESULT)sk->brCard;
+        }
+        case WM_CTLCOLORBTN: {
+            SpSkin* sk = spSkin(hwnd);
+            if (!sk) break;
+            SetBkMode((HDC)wParam, TRANSPARENT);
+            SetBkColor((HDC)wParam, SP_CARD);
+            SetTextColor((HDC)wParam, SP_TEXT);
+            return (LRESULT)sk->brCard;
+        }
+        case WM_CTLCOLOREDIT: {
+            SpSkin* sk = spSkin(hwnd);
+            if (!sk) break;
+            SetBkColor((HDC)wParam, SP_FILL);
+            SetTextColor((HDC)wParam, SP_TEXT);
+            return (LRESULT)sk->brFill;
+        }
+        case WM_DRAWITEM: {
+            LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lParam;
+            if (!dis || dis->CtlType != ODT_BUTTON) break;
+            SpSkin* sk = spSkin(hwnd);
+            if (!sk) break;
+            const int  id      = (int)dis->CtlID;
+            const bool primary = (id == IDC_SP_AI_SAVE);
+            const bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+            const bool onCard  = (id == IDC_SP_AI_OPEN || id == IDC_SP_AI_ONCE ||
+                                  id == IDC_SP_TEST);
+            RECT r = dis->rcItem;
+            HDC dc = dis->hDC;
+            const int rad = (int)(8 * sk->scale);
+            HBRUSH outer = CreateSolidBrush(onCard ? SP_CARD : SP_BG);
+            FillRect(dc, &r, outer);
+            DeleteObject(outer);
+            COLORREF fill   = primary ? (pressed ? SP_ACC_DN : SP_ACCENT)
+                                      : (pressed ? RGB(240, 242, 246) : SP_CARD);
+            COLORREF border = primary ? (pressed ? SP_ACC_DN : SP_ACCENT) : SP_BTN_BD;
+            spRoundFill(dc, r, rad, fill, border);
+            wchar_t txt[256] = {0};
+            GetWindowTextW(dis->hwndItem, txt, 256);
+            spDText(dc, txt, r, sk->fontBody, primary ? SP_CARD : SP_LABEL,
+                    DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            if (dis->itemState & ODS_FOCUS) {
+                RECT fr = r;
+                InflateRect(&fr, -(int)(4 * sk->scale), -(int)(4 * sk->scale));
+                HPEN p = CreatePen(PS_SOLID, 1, primary ? RGB(180, 205, 255) : SP_BTN_BD);
+                HGDIOBJ op = SelectObject(dc, p);
+                HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                RoundRect(dc, fr.left, fr.top, fr.right, fr.bottom,
+                          (int)(6 * sk->scale) * 2, (int)(6 * sk->scale) * 2);
+                SelectObject(dc, ob);
+                SelectObject(dc, op);
+                DeleteObject(p);
+            }
+            return TRUE;
+        }
+        case WM_COMMAND: {
+            if (!app) break;
+            const bool en = app->settings.isEnglish;
+            const int id = LOWORD(wParam);
+            auto hint = [&](const wchar_t* t) {
+                SetDlgItemTextW(hwnd, IDC_SP_HINT, t);
+            };
+            switch (id) {
+                case IDC_SP_BUBBLE_ON:
+                case IDC_SP_STATUS:
+                case IDC_SP_DETAIL:
+                case IDC_SP_KEYS:
+                case IDC_SP_STYLE:
+                case IDC_SP_FONT:
+                case IDC_SP_HOLD:
+                    spApplyBubble(hwnd, *app);
+                    hint(spTrW(en, L"\u5DF2\u5E94\u7528\uFF0C\u6C14\u6CE1\u8BBE\u7F6E\u7ACB\u5373\u751F\u6548", L"Applied \u2014 takes effect right away"));
+                    return 0;
+                case IDC_SP_TEST:
+                    spApplyBubble(hwnd, *app);
+                    app->physics.triggerSay(
+                        en ? L"Bubble preview: a longer sentence to check auto line wrapping and spacing."
+                           : L"\u6C14\u6CE1\u9884\u89C8\uFF1A\u8FD9\u662F\u4E00\u6761\u6BD4\u8F83\u957F\u7684\u53E5\u5B50\uFF0C\u7528\u6765\u770B\u770B\u6362\u884C\u3001\u7559\u767D\u548C\u5C16\u89D2\u662F\u5426\u90FD\u6B63\u5E38\uFF0C\u987A\u4FBF\u786E\u8BA4\u5B57\u53F7\u4E0E\u505C\u7559\u65F6\u957F\u3002");
+                    hint(spTrW(en, L"\u5DF2\u5F39\u51FA\u9884\u89C8\u6C14\u6CE1", L"Preview bubble popped"));
+                    return 0;
+                case IDC_SP_AI_ON: {
+                    app->settings.aiBridgeEnabled =
+                        IsDlgButtonChecked(hwnd, IDC_SP_AI_ON) == BST_CHECKED;
+                    app->settings.saveToRegistry();
+                    if (app->settings.aiBridgeEnabled) launchAiBridge(false);
+                    hint(app->settings.aiBridgeEnabled
+                             ? spTrW(en, L"AI \u6865\u5DF2\u5F00\u542F", L"AI bridge enabled")
+                             : spTrW(en, L"AI \u6865\u5DF2\u5173\u95ED", L"AI bridge disabled"));
+                    return 0;
+                }
+                case IDC_SP_AI_SAVE:
+                case IDC_SP_AI_ONCE: {
+                    AiBridgeConfig cfg;
+                    wchar_t buf[2048];
+                    GetDlgItemTextW(hwnd, IDC_SP_AI_URL, buf, 2048);   cfg.baseUrl = buf;
+                    GetDlgItemTextW(hwnd, IDC_SP_AI_MODEL, buf, 2048); cfg.model = buf;
+                    GetDlgItemTextW(hwnd, IDC_SP_AI_KEY, buf, 2048);   cfg.apiKey = buf;
+                    LRESULT sel = SendDlgItemMessageW(hwnd, IDC_SP_AI_STYLE, CB_GETCURSEL, 0, 0);
+                    const wchar_t* styles[4] = {L"\u7B80\u6D01", L"\u6BD2\u820C", L"\u6E29\u67D4", L"\u5DE5\u4F5C\u72C2"};
+                    const wchar_t* stylesEn[4] = {L"Concise", L"Snarky", L"Gentle", L"Workaholic"};
+                    int si = (sel == CB_ERR) ? 0 : (int)sel;
+                    if (si < 0 || si > 3) si = 0;
+                    cfg.style = styles[si];
+                    app->settings.aiStylePreset = si;
+                    if (!writeAiBridgeConfig(cfg)) {
+                        MessageBoxW(hwnd, spTrW(en, L"ai.json \u5199\u5165\u5931\u8D25\uFF0C\u8BF7\u68C0\u67E5 %APPDATA%\\Tama \u76EE\u5F55\u6743\u9650\u3002",
+                                                L"Could not write ai.json. Check %APPDATA%\\Tama permissions."),
+                                    spTrW(en, L"\u4FDD\u5B58\u5931\u8D25", L"Save failed"), MB_ICONWARNING | MB_OK);
+                        return 0;
+                    }
+                    app->settings.saveToRegistry();
+                    if (id == IDC_SP_AI_ONCE) {
+                        app->physics.triggerSay(
+                            spTrW(en, L"Asked the AI, one moment...", L"Asked the AI, one moment..."));
+                        launchAiBridge(true);
+                        hint(spTrW(en, L"\u5DF2\u8BF7\u6C42 AI\uFF0C\u7A0D\u7B49\u7247\u523B", L"Asked the AI, one moment"));
+                    } else {
+                        std::wstring path = spAiConfigPath();
+                        hint(spTrW(en, L"\u5DF2\u4FDD\u5B58\u5230 ai.json \u5E76\u5E94\u7528", L"Saved to ai.json and applied"));
+                        (void)path;
+                    }
+                    (void)stylesEn;
+                    return 0;
+                }
+                case IDC_SP_AI_OPEN: {
+                    std::wstring path = spAiConfigPath();
+                    if (path.empty()) return 0;
+                    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    hint(spTrW(en, L"\u5DF2\u7528\u9ED8\u8BA4\u7A0B\u5E8F\u6253\u5F00 ai.json", L"Opened ai.json"));
+                    return 0;
+                }
+                case IDC_SP_CLOSE:
+                    DestroyWindow(hwnd);
+                    return 0;
+                default:
+                    break;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY: {
+            SpSkin* sk = spSkin(hwnd);
+            if (sk) {
+                if (sk->fontBody)  DeleteObject(sk->fontBody);
+                if (sk->fontTitle) DeleteObject(sk->fontTitle);
+                if (sk->fontBig)   DeleteObject(sk->fontBig);
+                if (sk->fontSmall) DeleteObject(sk->fontSmall);
+                if (sk->brBg)      DeleteObject(sk->brBg);
+                if (sk->brCard)    DeleteObject(sk->brCard);
+                if (sk->brFill)    DeleteObject(sk->brFill);
+                delete sk;
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            if (app && app->settingsPanel == hwnd) app->settingsPanel = nullptr;
+            return 0;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+
 void showDressingRoom(AppState& app) {
     if (app.dressingRoom) { refreshDressingRoom(app); ShowWindow(app.dressingRoom, SW_SHOWNORMAL); SetForegroundWindow(app.dressingRoom); return; }
     HINSTANCE inst = GetModuleHandleW(nullptr);
@@ -1919,9 +2656,58 @@ void showContextMenu(AppState& app, POINT screenPt) {
         AppendMenuW(remindersMenu, MF_STRING, CMD_REMIND_TEST, tr2(L"\u7ACB\u5373\u6D4B\u8BD5\u63D0\u9192", L"Test reminder now"));
         AppendMenuW(remindersMenu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(remindersMenu, MF_STRING, CMD_FEED_TREAT, tr2(L"\u5582\u5C0F\u9C7C\u5E72", L"Feed a treat"));
+        AppendMenuW(remindersMenu, MF_STRING, CMD_FEED_KIBBLE, tr2(L"\u5582\u4E00\u888B\u732B\u7CAE", L"Feed a bag of kibble"));
+        AppendMenuW(remindersMenu, MF_STRING, CMD_LIFE_STATUS, tr2(L"\u770B\u770B\u5B83\u73B0\u5728\u600E\u4E48\u6837", L"Check its status"));
+        AppendMenuW(remindersMenu, MF_STRING | (app.settings.lifeTalkEnabled ? MF_CHECKED : 0), CMD_LIFE_TALK_TOGGLE, tr2(L"\u81EA\u5DF1\u627E\u8BDD\u8BF4", L"Chat on its own"));
+        AppendMenuW(remindersMenu, MF_STRING | (app.settings.weatherSenseEnabled ? MF_CHECKED : 0), CMD_LIFE_WEATHER_TOGGLE, tr2(L"\u5929\u6C14\u611F\u77E5", L"Weather sensing"));
         AppendMenuW(remindersMenu, MF_STRING | (app.settings.wanderEnabled ? MF_CHECKED : 0), CMD_TOGGLE_WANDER, tr2(L"\u95F2\u65F6\u81EA\u5DF1\u6E9C\u8FBE", L"Wander when idle"));
         AppendMenuW(remindersMenu, MF_STRING, CMD_WANDER_NOW, tr2(L"\u8BA9\u5B83\u901B\u901B", L"Wander somewhere"));
     }
+    // ---- 气泡对话 & AI 桥（可设计入口）----
+    HMENU bubbleMenu = CreatePopupMenu();
+    AppendMenuW(bubbleMenu, MF_STRING | (app.settings.bubbleEnabled ? MF_CHECKED : 0),
+                CMD_BUBBLE_TOGGLE, tr(L"\u542F\u7528\u5BF9\u8BDD\u6C14\u6CE1", L"Enable chat bubbles"));
+    HMENU bubbleStyleMenu = CreatePopupMenu();
+    AppendMenuW(bubbleStyleMenu, MF_STRING | (app.settings.bubbleStyleMode == 0 ? MF_CHECKED : 0),
+                CMD_BUBBLE_STYLE_0, tr(L"\u5361\u7247\uFF08\u9ED8\u8BA4\uFF09", L"Card (default)"));
+    AppendMenuW(bubbleStyleMenu, MF_STRING | (app.settings.bubbleStyleMode == 1 ? MF_CHECKED : 0),
+                CMD_BUBBLE_STYLE_1, tr(L"\u6781\u7B80\uFF08\u53EA\u7559\u5B57\uFF09", L"Minimal"));
+    AppendMenuW(bubbleStyleMenu, MF_STRING | (app.settings.bubbleStyleMode == 2 ? MF_CHECKED : 0),
+                CMD_BUBBLE_STYLE_2, tr(L"\u6697\u8272", L"Dark"));
+    AppendMenuW(bubbleMenu, MF_POPUP, (UINT_PTR)bubbleStyleMenu, tr(L"\u6C14\u6CE1\u6837\u5F0F", L"Bubble style"));
+    HMENU bubbleFontMenu = CreatePopupMenu();
+    AppendMenuW(bubbleFontMenu, MF_STRING | (app.settings.bubbleFontSizeMode == 0 ? MF_CHECKED : 0),
+                CMD_BUBBLE_FONT_S, tr(L"\u5C0F", L"Small"));
+    AppendMenuW(bubbleFontMenu, MF_STRING | (app.settings.bubbleFontSizeMode == 1 ? MF_CHECKED : 0),
+                CMD_BUBBLE_FONT_M, tr(L"\u4E2D\uFF08\u9ED8\u8BA4\uFF09", L"Medium"));
+    AppendMenuW(bubbleFontMenu, MF_STRING | (app.settings.bubbleFontSizeMode == 2 ? MF_CHECKED : 0),
+                CMD_BUBBLE_FONT_L, tr(L"\u5927", L"Large"));
+    AppendMenuW(bubbleMenu, MF_POPUP, (UINT_PTR)bubbleFontMenu, tr(L"\u5B57\u53F7", L"Font size"));
+    HMENU bubbleHoldMenu = CreatePopupMenu();
+    AppendMenuW(bubbleHoldMenu, MF_STRING | (app.settings.bubbleHoldMode == 0 ? MF_CHECKED : 0),
+                CMD_BUBBLE_HOLD_S, tr(L"\u77ED", L"Short"));
+    AppendMenuW(bubbleHoldMenu, MF_STRING | (app.settings.bubbleHoldMode == 1 ? MF_CHECKED : 0),
+                CMD_BUBBLE_HOLD_N, tr(L"\u6807\u51C6\uFF08\u9ED8\u8BA4\uFF09", L"Normal"));
+    AppendMenuW(bubbleHoldMenu, MF_STRING | (app.settings.bubbleHoldMode == 2 ? MF_CHECKED : 0),
+                CMD_BUBBLE_HOLD_L, tr(L"\u957F", L"Long"));
+    AppendMenuW(bubbleMenu, MF_POPUP, (UINT_PTR)bubbleHoldMenu, tr(L"\u505C\u7559\u65F6\u957F", L"Hold time"));
+    AppendMenuW(bubbleMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(bubbleMenu, MF_STRING | (app.settings.bubbleShowStatus ? MF_CHECKED : 0),
+                CMD_BUBBLE_STATUS_TOGGLE, tr(L"\u72B6\u6001\u53D8\u5316\u65F6\u5F39\u6C14\u6CE1", L"Bubble on state change"));
+    AppendMenuW(bubbleMenu, MF_STRING | (app.settings.bubbleShowDetail ? MF_CHECKED : 0),
+                CMD_BUBBLE_DETAIL_TOGGLE, tr(L"\u5E26\u5DE5\u5177 / \u6587\u4EF6\u540D", L"Show tool / file detail"));
+    AppendMenuW(bubbleMenu, MF_STRING | (app.settings.bubbleShowKeys ? MF_CHECKED : 0),
+                CMD_BUBBLE_KEYS_TOGGLE, tr(L"\u6309\u952E / \u6478\u732B\u788E\u788E\u5FF5", L"Key & petting chatter"));
+    AppendMenuW(bubbleMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(bubbleMenu, MF_STRING, CMD_BUBBLE_TEST_SAY, tr(L"\u5F39\u4E00\u6761\u770B\u770B", L"Preview bubble"));
+    AppendMenuW(bubbleMenu, MF_STRING | (app.settings.aiBridgeEnabled ? MF_CHECKED : 0),
+                CMD_AI_BRIDGE_TOGGLE, tr(L"\u968F\u542F\u52A8\u8FD0\u884C AI \u6865", L"Auto-run AI bridge"));
+    AppendMenuW(bubbleMenu, MF_STRING, CMD_AI_ONCE, tr(L"\u8BA9 AI \u73B0\u5728\u8BF4\u4E00\u53E5", L"Ask AI now"));
+    AppendMenuW(bubbleMenu, MF_STRING, CMD_AI_OPEN_CONFIG, tr(L"\u6253\u5F00 ai.json", L"Open ai.json"));
+    AppendMenuW(bubbleMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(bubbleMenu, MF_STRING, CMD_OPEN_SETTINGS_PANEL, tr(L"\u2699 \u8BBE\u7F6E\u9762\u677F\u2026", L"\u2699 Settings panel\u2026"));
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)bubbleMenu, tr(L"\U0001F4AC \u6C14\u6CE1\u4E0E AI", L"\U0001F4AC Bubble & AI"));
+
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)coatMenu, tr(L"\u732B\u54AA\u76AE\u80A4", L"Cat Skin"));
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)appearanceMenu, tr(L"\U0001F3A8 \u5916\u89C2", L"\U0001F3A8 Appearance"));
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)windowMenu, tr(L"\U0001F5A5 \u7A97\u53E3", L"\U0001F5A5 Window"));
@@ -2011,6 +2797,79 @@ void showContextMenu(AppState& app, POINT screenPt) {
         case CMD_TOGGLE_AUTOSTART:
             setAutoStartEnabled(!isAutoStartEnabled());
             break;
+        case CMD_OPEN_SETTINGS_PANEL:
+            showSettingsPanel(app);
+            break;
+        case CMD_BUBBLE_TOGGLE:
+            app.settings.bubbleEnabled = !app.settings.bubbleEnabled;
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            showTrayBalloon(app, L"Tama \u6C14\u6CE1",
+                            app.settings.bubbleEnabled ? L"\u5DF2\u5F00\u542F\u5BF9\u8BDD\u6C14\u6CE1"
+                                                       : L"\u5DF2\u5173\u95ED\u5BF9\u8BDD\u6C14\u6CE1");
+            break;
+        case CMD_BUBBLE_STYLE_0:
+        case CMD_BUBBLE_STYLE_1:
+        case CMD_BUBBLE_STYLE_2:
+            app.settings.bubbleStyleMode = (cmd == CMD_BUBBLE_STYLE_0) ? 0
+                                         : (cmd == CMD_BUBBLE_STYLE_1 ? 1 : 2);
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_FONT_S:
+        case CMD_BUBBLE_FONT_M:
+        case CMD_BUBBLE_FONT_L:
+            app.settings.bubbleFontSizeMode = (cmd == CMD_BUBBLE_FONT_S) ? 0
+                                            : (cmd == CMD_BUBBLE_FONT_M ? 1 : 2);
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_HOLD_S:
+        case CMD_BUBBLE_HOLD_N:
+        case CMD_BUBBLE_HOLD_L:
+            app.settings.bubbleHoldMode = (cmd == CMD_BUBBLE_HOLD_S) ? 0
+                                        : (cmd == CMD_BUBBLE_HOLD_N ? 1 : 2);
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_STATUS_TOGGLE:
+            app.settings.bubbleShowStatus = !app.settings.bubbleShowStatus;
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_DETAIL_TOGGLE:
+            app.settings.bubbleShowDetail = !app.settings.bubbleShowDetail;
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_KEYS_TOGGLE:
+            app.settings.bubbleShowKeys = !app.settings.bubbleShowKeys;
+            app.settings.saveToRegistry();
+            app.physics.applyBubbleSettings(app.settings);
+            break;
+        case CMD_BUBBLE_TEST_SAY:
+            app.physics.applyBubbleSettings(app.settings);
+            app.physics.triggerSay(
+                app.settings.isEnglish
+                    ? L"Bubble preview: a longer sentence to check auto line wrapping and hold time."
+                    : L"\u6C14\u6CE1\u9884\u89C8\uFF1A\u8FD9\u662F\u4E00\u6761\u6BD4\u8F83\u957F\u7684\u6D4B\u8BD5\u53E5\u5B50\uFF0C\u770B\u770B\u81EA\u52A8\u6362\u884C\u548C\u505C\u7559\u65F6\u95F4\u662F\u4E0D\u662F\u5408\u9002\u3002");
+            break;
+        case CMD_AI_BRIDGE_TOGGLE:
+            app.settings.aiBridgeEnabled = !app.settings.aiBridgeEnabled;
+            app.settings.saveToRegistry();
+            if (app.settings.aiBridgeEnabled) launchAiBridge(false);
+            break;
+        case CMD_AI_ONCE:
+            launchAiBridge(true);
+            break;
+        case CMD_AI_OPEN_CONFIG: {
+            std::wstring aiPath = spAiConfigPath();
+            if (!aiPath.empty()) {
+                if (GetFileAttributesW(aiPath.c_str()) == INVALID_FILE_ATTRIBUTES) writeAiBridgeConfig(readAiBridgeConfig());
+                ShellExecuteW(nullptr, L"open", aiPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
         case CMD_TOGGLE_BADGES:
             app.settings.showKeyBadges = !app.settings.showKeyBadges;
             app.settings.saveToRegistry();
@@ -2181,7 +3040,37 @@ void showContextMenu(AppState& app, POINT screenPt) {
         case CMD_FEED_TREAT:
             app.physics.feed();
             app.physics.addPawPrint({ 150.0f, 268.0f });
+            app.life.onFed(nowSeconds());
             showTrayBalloon(app, L"Tama", app.settings.isEnglish ? L"*nom nom*" : L"小鱼干真好吃\uFF5E");
+            break;
+        case CMD_FEED_KIBBLE:
+            app.physics.feed();
+            app.physics.addPawPrint({ 150.0f, 268.0f });
+            app.physics.addPawPrint({ 182.0f, 281.0f });
+            app.life.onFed(nowSeconds());
+            showTrayBalloon(app, L"Tama", app.settings.isEnglish ? L"*crunch crunch*" : L"\u732B\u7CAE\u8FD8\u884C\uFF0C\u4E0B\u6B21\u591A\u6765\u70B9");
+            break;
+        case CMD_LIFE_STATUS: {
+            app.life.syncEnergy(app.physics);
+            std::wstring st = app.life.statusLine(app.settings.isEnglish);
+            app.physics.triggerSay(st);
+            showTrayBalloon(app, L"Tama", st.c_str());
+            break;
+        }
+        case CMD_LIFE_TALK_TOGGLE:
+            app.settings.lifeTalkEnabled = !app.settings.lifeTalkEnabled;
+            app.settings.saveToRegistry();
+            app.physics.triggerSay(app.settings.lifeTalkEnabled
+                ? (app.settings.isEnglish ? L"Alright, I will talk more." : L"\u884C\uFF0C\u6211\u4EE5\u540E\u81EA\u5DF1\u627E\u8BDD\u8BF4")
+                : (app.settings.isEnglish ? L"Fine, I will keep quiet." : L"\u597D\uFF0C\u6211\u95ED\u5634"));
+            break;
+        case CMD_LIFE_WEATHER_TOGGLE:
+            app.settings.weatherSenseEnabled = !app.settings.weatherSenseEnabled;
+            app.settings.saveToRegistry();
+            app.life.nextPoll = app.settings.weatherSenseEnabled ? 0.0 : (nowSeconds() + 1.0e9);
+            app.physics.triggerSay(app.settings.weatherSenseEnabled
+                ? (app.settings.isEnglish ? L"Weather sensing on." : L"\u884C\uFF0C\u6211\u5F00\u59CB\u770B\u5929\u6C14\u4E86")
+                : (app.settings.isEnglish ? L"Weather sensing off." : L"\u5929\u6C14\u5C31\u4E0D\u770B\u4E86"));
             break;
         case CMD_TOGGLE_WANDER:
             app.settings.wanderEnabled = !app.settings.wanderEnabled;
@@ -2651,6 +3540,8 @@ void tickAndRender(AppState& app) {
     // DSH 睡眠态：外部 state.json 声明 sleep=true 时每帧钉住 sleepiness，避免自然衰减醒来
     if (g_dshSleep) app.physics.sleepiness = std::max(app.physics.sleepiness, 0.96f);
     app.physics.step(dt, wr, app.input, app.settings);
+    // 生活层：把时间 / 天气 / 击键量 / 饥饿转成自发台词（只说话，不改动姿态）
+    app.life.tick(nowSeconds(), (double)dt, app.physics, app.settings);
     if (!physicsLooksSane(app.physics)) {
         // A single non-finite value would otherwise make every later frame draw nothing (the cat
         // "vanishes" until restart). Rebuild the pose but keep the session statistics.
@@ -3244,6 +4135,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     AppState app;
     g_app = &app;
     app.settings.loadFromRegistry();
+    app.physics.applyBubbleSettings(app.settings);
+    app.life.reset(nowSeconds());
     const bool wanderTest = commandLineHasFlag(L"--wander-test");
     app.skins.reload();
     app.isElevated = isCurrentProcessElevated();
@@ -3287,6 +4180,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                                       held.count(PhysicalKey::LeftOption) > 0 || held.count(PhysicalKey::RightOption) > 0,
                                       held.count(PhysicalKey::LeftCommand) > 0 || held.count(PhysicalKey::RightCommand) > 0);
         app.physics.triggerKeyDown(k, app.settings);
+        app.life.onKeystroke(nowSeconds(), app.physics);
         if (app.settings.soundEnabled) {
             static double lastClick = 0.0;
             double cn = nowSeconds();
@@ -3381,6 +4275,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     ShowWindow(app.hwnd, SW_SHOWNOACTIVATE);
+    if (app.settings.aiBridgeEnabled) launchAiBridge(false);
     app.lastTickTime = nowSeconds();
     tickAndRender(app);
     app.nextFrameTime = nowSeconds() + FRAME_INTERVAL;
